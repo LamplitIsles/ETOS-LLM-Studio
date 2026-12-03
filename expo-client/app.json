@@ -12,7 +12,8 @@
     },
     "ios": {
       "bundleIdentifier": "io.guion.etos.cfl4960",
-      "appleTeamId": "RL5WAW5828"
+      "appleTeamId": "RL5WAW5828",
+      "config": { "usesNonExemptEncryption": false }
     },
     "web": {
       "bundler": "metro"
