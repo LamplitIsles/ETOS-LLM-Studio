@@ -1,11 +1,11 @@
-import { loadImage, type ImageData, type MediaTransport } from './transport';
+import { loadImage, type ChatImageVariant, type ImageData, type MediaTransport } from './transport';
 
 const MAX_ENTRIES = 48;
 const MAX_BYTES = 16_000_000;
 const MAX_PENDING = 16;
 const MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 type Waiter = { active: () => boolean; signal?: AbortSignal; resolve(value: ImageData): void; reject(error: Error): void; abort(): void };
-type Pending = { key: string; media: MediaTransport; id: string; variant: 'preview' | 'original'; running: boolean; abort: AbortController; scope: () => boolean; waiters: Set<Waiter> };
+type Pending = { key: string; media: MediaTransport; id: string; variant: ChatImageVariant; running: boolean; abort: AbortController; scope: () => boolean; waiters: Set<Waiter> };
 type Cached = { image: ImageData; expires: number };
 const aborted = () => Object.assign(new Error('aborted'), { name: 'AbortError' });
 const copy = (image: ImageData): ImageData => ({ contentType: image.contentType, bytes: image.bytes.slice() });
@@ -74,10 +74,10 @@ export class ImageSessionCache {
       }).finally(() => { this.running--; this.pump(); });
     }
   }
-  read(media: MediaTransport, id: string, variant: 'preview' | 'original', scope: () => boolean, active: () => boolean, signal?: AbortSignal): Promise<ImageData> {
+  read(media: MediaTransport, id: string, variant: ChatImageVariant, scope: () => boolean, active: () => boolean, signal?: AbortSignal): Promise<ImageData> {
     if (!scope() || !active()) return Promise.reject(new Error('session_changed'));
     if (signal?.aborted) return Promise.reject(aborted());
-    if (!/^[A-Za-z0-9_-]{1,100}$/.test(id) || (variant !== 'preview' && variant !== 'original')) return Promise.reject(new Error('invalid_media'));
+    if (!/^[A-Za-z0-9_-]{1,100}$/.test(id) || (variant !== 'thumbnail' && variant !== 'original')) return Promise.reject(new Error('invalid_media'));
     const key = this.key(media, id, variant), item = this.cache.get(key);
     if (item && item.expires <= Date.now()) this.forget(key);
     else if (item) {

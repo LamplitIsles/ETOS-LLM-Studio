@@ -128,7 +128,9 @@ test('ready agent sticker retains message attachment identity and original trans
   const raw = inflateSync(png.subarray(41, 41 + png.readUInt32BE(33)));
   const alpha = Array.from({ length: 256 }, (_, index) => raw[Math.floor(index / 16) * 65 + 1 + (index % 16) * 4 + 3]);
   assert.ok(alpha.includes(0) && alpha.includes(255), 'synthetic image has transparent and opaque pixels');
-  assert.notDeepEqual((await loadImage(media, message.images![0].attachmentId, controller.scope())).bytes, image.bytes);
+  const preview = await media.read(`/api/chat/media/${message.images![0].attachmentId}/preview`);
+  assert.ok(preview.ok);
+  assert.notDeepEqual(new Uint8Array(await preview.arrayBuffer()), image.bytes);
   controller.stop();
 });
 

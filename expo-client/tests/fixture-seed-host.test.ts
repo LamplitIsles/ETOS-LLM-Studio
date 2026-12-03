@@ -7,7 +7,7 @@ import { createSeedProxy } from '../scripts/seed-proxy.mjs';
 import { openChat } from '../vendor/contracts/src/client';
 import type { ChatView } from '../vendor/contracts/src/index';
 import { startFixtureSeedHost } from './fixtures/seed-host';
-import { fixtureImageBase64 } from './fixtures/fixture-art';
+import { fixtureImageBase64, fixtureThumbnailBase64 } from './fixtures/fixture-art';
 import { fixtureWorkspaceImagePath } from './fixtures/fixture-attachments';
 
 test('isolated fixture host serves seed status, chat protocol, history and staged media through the seed proxy', async t => {
@@ -26,6 +26,9 @@ test('isolated fixture host serves seed status, chat protocol, history and stage
   }
   assert.deepEqual(JSON.parse((await request('/api/auth/status')).body.toString()), { mode: 'passkey', state: 'signed_in' });
   assert.equal((await request('/api/chat/media/fixture-image/preview')).status, 200);
+  assert.equal((await request('/api/image-thumbnails/chat/fixture-image')).body.toString('base64'), fixtureThumbnailBase64);
+  for (const path of ['/api/image-thumbnails/chat/fixture-image?x=1', '/api/image-thumbnails/album/fixture-image', '/api/image-thumbnails/chat/../fixture-image']) assert.equal((await request(path)).status, 404);
+  assert.equal((await request('/api/image-thumbnails/chat/fixture-image', 'POST', '{}')).status, 404);
   const workspacePath = `/api/chat/workspace-image?path=${encodeURIComponent(fixtureWorkspaceImagePath)}`;
   assert.equal((await request(workspacePath)).body.toString('base64'), fixtureImageBase64);
   for (const invalid of ['/api/chat/workspace-image', '/api/chat/workspace-image?path=x.png&x=1', '/api/chat/workspace-image?path=x.png&path=y.png', '/api/chat/workspace-image?path=%2E%2E%2Fprivate.png', '/api/chat/workspace-image?path=%ZZ.png', '/api/chat/workspace-image?path=x.svg']) assert.equal((await request(invalid)).status, 404, invalid);
@@ -75,5 +78,6 @@ test('isolated fixture host serves seed status, chat protocol, history and stage
   host.setStatus('signed_out');
   assert.equal(JSON.parse((await request('/api/auth/status')).body.toString()).state, 'signed_out');
   assert.equal((await request('/api/chat/media/fixture-image/preview')).status, 401);
+  assert.equal((await request('/api/image-thumbnails/chat/fixture-image')).status, 401);
   assert.equal((await request(workspacePath)).status, 401);
 });

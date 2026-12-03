@@ -1,5 +1,6 @@
-import { ImageRefSchema, StickerSchema, validate, type ImageRef, type Sticker, type StickerIdentity } from '../../vendor/contracts/src/index';
+import { ImageRefSchema, StickerSchema, validate, type ChatMessage, type ImageRef, type Sticker, type StickerIdentity } from '../../vendor/contracts/src/index';
 import type { ChatController, ChatSnapshot } from './chat';
+import { storedChatMessage } from './livestore/timeline';
 
 export type RecentSticker = { id: string; version: string; messageId: string; role: 'user' | 'agent'; createdAt: number; image: ImageRef };
 export type RecentStickers = { origin: string; sessionId: string; items: RecentSticker[]; current(): boolean };
@@ -13,7 +14,14 @@ export function recentStickers(controller: ChatController): RecentStickers | nul
   const scope = controller.scope();
   const current = () => scope() && controller.snapshot().view?.sessionId === view.sessionId && controller.snapshot().failure !== 'access_denied';
   if (!current()) return null;
-  const messages = new Map([...snapshot.history, ...view.messages].map(message => [message.id, message]));
+  const loaded: ChatMessage[] = snapshot.localTimeline
+    ? snapshot.localTimeline.rows.flatMap(row => {
+      if (row.sessionId !== view.sessionId || row.segmentIndex > 0) return [];
+      try { return [storedChatMessage(row)]; }
+      catch { return []; }
+    })
+    : [...snapshot.history, ...view.messages];
+  const messages = new Map(loaded.map(message => [message.id, message]));
   const candidates = [...messages.values()].flatMap(message => {
     if (message.role !== 'user' && message.role !== 'agent') return [];
     return (message.images ?? []).flatMap((raw, index) => {

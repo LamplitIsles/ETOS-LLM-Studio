@@ -22,7 +22,18 @@ test('native authorization uses fixed PKCE client and validates callback', async
 test('lost refresh remains pending across attempts and never replays', async () => {
   const h = harness(); h.grants.set(origin, { accessToken: 'old', refreshToken: 'single-use', expiresAt: 0, pending: false }); h.fail(true);
   await assert.rejects(h.auth.token(), /unavailable/); assert.equal(h.grants.get(origin)?.pending, true);
-  await assert.rejects(h.auth.token(), /authorization_required/); assert.equal(h.calls(), 1);
+  await assert.rejects(h.auth.token(), /refresh_pending/); assert.equal(h.calls(), 1);
+  assert.equal(await h.auth.hasOfflineGrant(origin), true);
+  await h.auth.signOut(); assert.equal(await h.auth.hasOfflineGrant(origin), false);
+});
+test('a definitive refresh rejection removes the offline grant', async () => {
+  let grant: Grant | null = { accessToken: 'old', refreshToken: 'revoked', expiresAt: 0, pending: false };
+  const auth = new NativeAuth({ store: { async load() { return grant; }, async save(_, next) { grant = next; }, async remove() { grant = null; } },
+    random: async () => '', challenge: async () => '', browser: async () => null, now: () => 0,
+    fetch: async () => new Response(null, { status: 401 }) });
+  auth.select(origin);
+  await assert.rejects(auth.token(), /authorization_required/);
+  assert.equal(await auth.hasOfflineGrant(origin), false);
 });
 test('concurrent refresh is shared', async () => {
   const h = harness(); h.grants.set(origin, { accessToken: 'old', refreshToken: 'single-use', expiresAt: 0, pending: false });

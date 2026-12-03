@@ -12,8 +12,10 @@ import type { ChatMessage, FileRef, ImageRef } from '../vendor/contracts/src/ind
 import type { StickerIdentity } from '../vendor/contracts/src/index';
 import { createDevelopmentSeedChat, developmentSeedAvailable, developmentSeedStatus } from './cfl/seed.web';
 import { AdmissionError, type ChatController, type ChatControllerSnapshot, type SendAdmission } from './cfl/chat';
+import { ControllerOwner } from './cfl/controller-owner';
 import { createNativeAuth } from './cfl/native-runtime';
 import { createNativeChat } from './cfl/factory.native';
+import { forgetNativeTimeline } from './cfl/livestore/native';
 import { createWebChat } from './cfl/factory.web';
 import { WebAuth } from './cfl/web-auth';
 import { loadAppearance, loadAppearanceImage } from './cfl/appearance';
@@ -61,22 +63,22 @@ const InputArea: React.ComponentType<InputAreaProps> = inputAreaModule?.InputAre
 
 type Client = { controller: ChatController; media: ApiTransport };
 type Mode = 'seed' | 'native' | 'web';
-type AppearanceView = { client: Client; sessionId: string; name: string; avatar?: string; portrait?: string; landscape?: string };
+type AppearanceView = { client: Client; mediaScope: string; name: string; avatar?: string; portrait?: string; landscape?: string };
 const journalNeedsCheck = (error: unknown) => error instanceof AdmissionError && error.journal === 'unknown' || error instanceof Error && error.message === 'journal_uncertain';
 
-function AuthImage({ id, media, controller, mediaType, sticker = false, local, onRemoteReady, phase, width = 200, height = 150 }: { id: string; media: ApiTransport; controller: ChatController; mediaType: string; sticker?: boolean; local?: LocalImagePreview; onRemoteReady?: (id: string) => void; phase?: 'pending' | 'confirmed'; width?: number; height?: number }) {
+function AuthImage({ id, media, controller, mediaReady, mediaType, sticker = false, local, onRemoteReady, phase, width = 200, height = 150 }: { id: string; media: ApiTransport; controller: ChatController; mediaReady: boolean; mediaType: string; sticker?: boolean; local?: LocalImagePreview; onRemoteReady?: (id: string) => void; phase?: 'pending' | 'confirmed'; width?: number; height?: number }) {
   const [value, setValue] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [opaqueSize, setOpaqueSize] = useState<{ width: number; height: number } | null>(null);
+  const useDraft = phase === 'pending' && !!local?.draft;
   useEffect(() => {
+    setValue(null); setFailed(false); setLoaded(false); setOpaqueSize(null);
+    if (!mediaReady || useDraft) return;
     let active = true;
     const abort = new AbortController();
-    setValue(null); setFailed(false); setLoaded(false); setOpaqueSize(null);
     const current = controller.scope();
-    // JPEG previews are opaque; formats that can carry transparency or animation
-    // need the original attachment rather than a converted preview.
-    void controller.readImage(media, id, () => active && current(), sticker || mediaType !== 'image/jpeg' ? 'original' : 'preview', abort.signal).then(image => {
+    void controller.readImage(media, id, () => active && current(), sticker || mediaType === 'image/gif' ? 'original' : 'thumbnail', abort.signal).then(image => {
       if (!active || !current()) return;
       const { bytes, contentType } = image;
       let binary = '';
@@ -92,8 +94,8 @@ function AuthImage({ id, media, controller, mediaType, sticker = false, local, o
       }).catch(() => {});
     }).catch(() => { if (active && current()) setFailed(true); });
     return () => { active = false; abort.abort(); };
-  }, [id, media, controller, mediaType, sticker, phase]);
-  useEffect(() => { if (loaded && local?.draft) onRemoteReady?.(local.attachmentId); }, [loaded, local, onRemoteReady]);
+  }, [id, media, controller, mediaReady, mediaType, sticker, phase, useDraft]);
+  useEffect(() => { if (loaded && phase === 'confirmed' && local?.draft) onRemoteReady?.(local.attachmentId); }, [loaded, phase, local, onRemoteReady]);
   const imageStyle = [styles.image, { width, height }];
   if (local?.draft) return <View style={imageStyle}>
     <Image source={{ uri: local.draft.uri }} accessibilityLabel="聊天图片" resizeMode="cover" style={imageStyle} />
@@ -116,8 +118,9 @@ function imageUri(image: ImageData, createdUrls: string[]): string {
 }
 
 
-function MessageBubble({ row, media, controller, sessionId, workspaceImages, latestRef, localImages, localFiles, onRemoteReady, onOpenImage, onFavoriteImage, favoriteBusy }: { row: Row; media: ApiTransport; controller: ChatController; sessionId: string; workspaceImages: boolean; latestRef?: React.RefObject<React.ComponentRef<typeof View> | null>; localImages?: readonly LocalImagePreview[]; localFiles?: readonly FileRef[]; onRemoteReady?: (id: string) => void; onOpenImage: (target: ImageViewerTarget) => void; onFavoriteImage: (image: ImageRef) => void; favoriteBusy: boolean }) {
+function MessageBubble({ row, media, controller, mediaScope, workspaceImages, latestRef, localImages, localFiles, onRemoteReady, onOpenImage, onFavoriteImage, favoriteBusy }: { row: Row; media: ApiTransport; controller: ChatController; mediaScope: string | null; workspaceImages: boolean; latestRef?: React.RefObject<React.ComponentRef<typeof View> | null>; localImages?: readonly LocalImagePreview[]; localFiles?: readonly FileRef[]; onRemoteReady?: (id: string) => void; onOpenImage: (target: ImageViewerTarget) => void; onFavoriteImage: (image: ImageRef) => void; favoriteBusy: boolean }) {
   const { dark } = useAppearance();
+  const mediaReady = mediaScope !== null;
   const item = row.original;
   const mine = row.user._id === 'me' && item?.source?.kind !== 'reminder';
   const foreground = mine ? '#ffffff' : dark ? '#f4f4f6' : '#252631';
@@ -132,19 +135,19 @@ function MessageBubble({ row, media, controller, sessionId, workspaceImages, lat
   const files = [...(localFiles ?? []).map(file => remoteFiles.find(remote => remote.attachmentId === file.attachmentId) ?? file), ...remoteFiles.filter(file => !localFileIds.has(file.attachmentId))];
   return <View ref={latestRef} nativeID={`timeline-${row._id}`} testID={mine ? 'message-user' : 'message-agent'} style={[styles.messageRow, mine ? styles.mine : styles.theirs, !mine && item?.source?.kind === 'reminder' && styles.reminderRow]}>
     {item?.source?.kind === 'reminder' && row.text ? <ReminderMessage text={row.text} /> : (row.text || row.pendingState === 'failed') ? <MessageSurface mine={mine}>
-      {!!row.text && <MessageText key={`${media.origin}:${sessionId}:${workspaceImages}`} messageId={row._id} text={row.text} foreground={foreground} dark={mine || dark} media={media} controller={controller} workspaceImages={workspaceImages} />}
+      {!!row.text && <MessageText key={JSON.stringify([media.origin, mediaScope, workspaceImages])} messageId={row._id} text={row.text} foreground={foreground} dark={mine || dark} media={media} controller={controller} workspaceImages={workspaceImages} />}
       {row.pendingState === 'failed' && <Text style={styles.errorSmall}>发送失败，请检查连接</Text>}
     </MessageSurface> : null}
     {!!imageItems.length && <View style={{ width: gridWidth, flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>{imageItems.map(({ image, local }) => {
       const id = image?.attachmentId ?? local!.attachmentId;
       const canFavorite = !!item && image?.availability === 'available';
       return <ChatImageActions key={JSON.stringify([row._id, id])} width={cellWidth} height={120} canFavorite={canFavorite} favoriteBusy={favoriteBusy} onOpen={() => onOpenImage(imageTarget(row, { image, local }))} onFavorite={() => { if (image && canFavorite) onFavoriteImage(image); }}>
-        {image ? <AuthImage id={id} media={media} controller={controller} mediaType={image.mediaType} local={local} onRemoteReady={onRemoteReady} phase={item ? 'confirmed' : 'pending'} width={cellWidth} height={120} /> : local?.draft ? <Image source={{ uri: local.draft.uri }} accessibilityLabel="聊天图片" resizeMode="cover" style={[styles.image, { width: cellWidth, height: 120 }]} /> : null}
+        {image ? <AuthImage key={mediaScope} id={id} media={media} controller={controller} mediaReady={mediaReady} mediaType={image.mediaType} local={local} onRemoteReady={onRemoteReady} phase={item ? 'confirmed' : 'pending'} width={cellWidth} height={120} /> : local?.draft ? <Image source={{ uri: local.draft.uri }} accessibilityLabel="聊天图片" resizeMode="cover" style={[styles.image, { width: cellWidth, height: 120 }]} /> : null}
       </ChatImageActions>;
     })}</View>}
-    {item?.images?.filter(image => image.sticker).map(image => <ChatImageActions key={JSON.stringify([row._id, image.attachmentId])} width={120} height={120} canFavorite={image.availability === 'available'} favoriteBusy={favoriteBusy} onOpen={() => onOpenImage(imageTarget(row, { image }))} onFavorite={() => onFavoriteImage(image)}><AuthImage id={image.attachmentId} media={media} controller={controller} mediaType={image.mediaType} sticker /></ChatImageActions>)}
+    {item?.images?.filter(image => image.sticker).map(image => <ChatImageActions key={JSON.stringify([row._id, image.attachmentId])} width={120} height={120} canFavorite={image.availability === 'available'} favoriteBusy={favoriteBusy} onOpen={() => onOpenImage(imageTarget(row, { image }))} onFavorite={() => onFavoriteImage(image)}><AuthImage key={mediaScope} id={image.attachmentId} media={media} controller={controller} mediaReady={mediaReady} mediaType={image.mediaType} sticker /></ChatImageActions>)}
     {files.map(file => <Text key={file.attachmentId} numberOfLines={1} style={placeholderStyle}>文件 · {file.name}</Text>)}
-    {row.pendingImages?.filter(image => !!image.sticker).map(image => <AuthImage key={JSON.stringify([row._id, image.attachmentId])} id={image.attachmentId} media={media} controller={controller} mediaType={image.mediaType} sticker />)}
+    {row.pendingImages?.filter(image => !!image.sticker).map(image => <AuthImage key={JSON.stringify([row._id, image.attachmentId, mediaScope])} id={image.attachmentId} media={media} controller={controller} mediaReady={mediaReady} mediaType={image.mediaType} sticker />)}
     {item?.ui != null && <Text style={placeholderStyle}>互动卡片 · 暂不支持显示</Text>}
     {item?.voice && <Text style={placeholderStyle}>语音消息 · 暂不支持播放</Text>}
     {item?.imageState && !item.images?.length && <Text style={placeholderStyle}>图片暂时不可用</Text>}
@@ -434,9 +437,15 @@ function AppContent() {
   const [confirmSignOut, setConfirmSignOut] = useState(false);
   const [appearance, setAppearance] = useState<AppearanceView | null>(null);
   const [appearanceRevision, setAppearanceRevision] = useState(0);
-  const auth = useMemo(() => createNativeAuth(), []);
-  const webAuth = useMemo(() => Platform.OS === 'web' ? new WebAuth() : null, []);
+  const [auth] = useState(createNativeAuth);
+  const [webAuth] = useState(() => Platform.OS === 'web' ? new WebAuth() : null);
   const active = useRef<Client | null>(client);
+  const controllerOwner = useRef<ControllerOwner<ChatControllerSnapshot> | null>(null);
+  if (!controllerOwner.current) controllerOwner.current = new ControllerOwner();
+  const restoreEpoch = useRef(0);
+  const restoreAllowed = useRef(true);
+  const replaceClient = (next: Client | null) => { active.current = next; setClient(next); };
+  const cancelRestore = () => { restoreAllowed.current = false; restoreEpoch.current++; setRestoring(false); };
   const recent = useMemo(() => client && snapshot ? recentStickers(client.controller) : null, [client, snapshot]);
   const draftRef = useRef('');
   const page = dark ? '#15191e' : '#eef0f2';
@@ -448,13 +457,15 @@ function AppContent() {
 
   useEffect(() => {
     active.current = client;
-    setSnapshot(null);
-    if (!client) return;
-    const unsubscribe = client.controller.subscribe(setSnapshot);
-    void client.controller.start().catch(() => setError('连接失败，请稍后重试。'));
-    return () => { unsubscribe(); client.controller.stop(); };
+    if (!client) { setSnapshot(null); return; }
+    return controllerOwner.current!.attach(client.controller, setSnapshot, () => setError('连接失败，请稍后重试。'));
   }, [client]);
-  const sessionId = snapshot?.view?.sessionId;
+  const sessionId = snapshot?.localTimeline?.sessionId ?? snapshot?.view?.sessionId;
+  const timelineScope = snapshot?.localTimeline?.scope;
+  // Local history can render before Chord confirms media access. A new replica can reuse the same attachment IDs.
+  const mediaScope = sessionId && snapshot?.view?.sessionId === sessionId
+    ? JSON.stringify([sessionId, timelineScope?.generation, timelineScope?.storeId])
+    : null;
   const inputAreaGeneration = useRef(0);
   const inputAreaSession = useMemo(() => ++inputAreaGeneration.current, [client, sessionId, inputAreaReset]);
   panelGeneration.current = inputAreaSession;
@@ -514,7 +525,7 @@ function AppContent() {
     } finally { nativePanelBusy.current = false; setPanelBusy(!!searchBlur.current || restoringPanelAfterSearch.current); }
   };
   useEffect(() => {
-    if (!client || !sessionId) return;
+    if (!client || !mediaScope) return;
     let active = true;
     const current = client.controller.scope();
     const urls: string[] = [];
@@ -523,44 +534,51 @@ function AppContent() {
     void (async () => {
       const value = await loadAppearance(client.media, stillCurrent);
       if (!value || !stillCurrent()) return;
-      const [avatar, portrait, landscape] = await Promise.all([
-        value.companionAvatar ? loadAppearanceImage(client.media, 'companionAvatar', stillCurrent).catch(() => null) : null,
-        value.backgrounds ? loadAppearanceImage(client.media, 'portrait', stillCurrent).catch(() => null) : null,
-        value.backgrounds ? loadAppearanceImage(client.media, 'landscape', stillCurrent).catch(() => null) : null,
+      setAppearance({ client, mediaScope, name: value.companionName });
+      const loadAsset = async (kind: 'companionAvatar' | 'portrait' | 'landscape', field: 'avatar' | 'portrait' | 'landscape') => {
+        const image = await loadAppearanceImage(client.media, kind, stillCurrent).catch(() => null);
+        if (!image || !stillCurrent()) return;
+        const uri = imageUri(image, urls);
+        setAppearance(previous => previous?.client === client && previous.mediaScope === mediaScope && stillCurrent()
+          ? { ...previous, [field]: uri }
+          : previous);
+      };
+      await Promise.all([
+        value.companionAvatar ? loadAsset('companionAvatar', 'avatar') : null,
+        value.backgrounds ? loadAsset('portrait', 'portrait') : null,
+        value.backgrounds ? loadAsset('landscape', 'landscape') : null,
       ]);
-      if (!stillCurrent()) return;
-      setAppearance({ client, sessionId, name: value.companionName,
-        avatar: avatar ? imageUri(avatar, urls) : undefined,
-        portrait: portrait ? imageUri(portrait, urls) : undefined,
-        landscape: landscape ? imageUri(landscape, urls) : undefined });
     })().catch(() => {});
     return () => { active = false; for (const url of urls) URL.revokeObjectURL(url); };
-  }, [client, sessionId, appearanceRevision]);
+  }, [client, mediaScope, appearanceRevision]);
   useEffect(() => {
-    let current = true;
+    let mounted = true;
+    const epoch = ++restoreEpoch.current;
+    const current = () => mounted && restoreAllowed.current && restoreEpoch.current === epoch && !active.current;
     void (async () => {
+      if (!current()) return;
       if (Platform.OS === 'web') {
         if (!webAuth) return;
         const seed = developmentSeedAvailable();
         const state = await (seed ? developmentSeedStatus() : webAuth.status());
-        if (!current) return;
+        if (!current()) return;
         setAuthState(state);
         if (state === 'signed_in') {
           setMode(seed ? 'seed' : 'web');
-          setClient(seed ? createDevelopmentSeedChat() : createWebChat());
+          replaceClient(seed ? createDevelopmentSeedChat() : createWebChat());
         }
       } else {
         const value = await AsyncStorage.getItem('etos.expo.lastOrigin');
-        if (!value || !current) return;
+        if (!value || !current()) return;
         setOrigin(value);
         auth.select(value);
-        await auth.token();
-        if (current) { setMode('native'); setClient(createNativeChat(value, auth)); }
+        if (!await auth.hasOfflineGrant(value)) return;
+        if (current()) { setMode('native'); replaceClient(createNativeChat(value, auth)); }
       }
     })().catch(() => {
-      if (current && Platform.OS === 'web') setError('无法连接，请检查服务地址。');
-    }).finally(() => { if (current) setRestoring(false); });
-    return () => { current = false; };
+      if (current() && Platform.OS === 'web') setError('无法连接，请检查服务地址。');
+    }).finally(() => { if (mounted && restoreEpoch.current === epoch) setRestoring(false); });
+    return () => { mounted = false; };
   }, [auth, webAuth]);
 
   const setText = (value: string) => { draftRef.current = value; setDraft(value); };
@@ -626,7 +644,7 @@ function AppContent() {
   const favoriteImage = useCallback(async (image: ImageRef) => {
     if (!client || !sessionId || favoriteFlight.current) return;
     const current = client.controller.scope(), latest = client.controller.snapshot();
-    const confirmed = [...latest.history, ...(latest.view?.messages ?? []), ...latest.detached.flatMap(range => range.messages)].some(message => message.images?.some(ref =>
+    const confirmed = visibleRowsFor(latest).some(row => row.original?.images?.some(ref =>
       ref.attachmentId === image.attachmentId && ref.availability === 'available' && ref.sticker?.id === image.sticker?.id && ref.sticker?.version === image.sticker?.version));
     if (active.current !== client || !current() || latest.view?.sessionId !== sessionId || !confirmed) return;
     const token = claimFavorite(); if (!token) return;
@@ -717,31 +735,38 @@ function AppContent() {
   };
   const connect = async () => {
     if (connecting) return;
+    cancelRestore();
     setConnecting(true); setError('');
     try {
       if (Platform.OS === 'web') {
         if (!webAuth) throw new Error('unavailable');
         if (developmentSeedAvailable()) {
           if (await developmentSeedStatus() !== 'signed_in') throw new Error('unavailable');
-          setMode('seed'); setClient(createDevelopmentSeedChat()); return;
+          setMode('seed'); replaceClient(createDevelopmentSeedChat()); return;
         }
         if (authState === 'setup') {
           if (!pairing.trim()) { setError('请输入配对码。'); return; }
           await webAuth.pair(pairing.trim()); setPairing('');
         } else await webAuth.signIn();
-        setMode('web'); setClient(createWebChat());
+        setMode('web'); replaceClient(createWebChat());
       } else {
         auth.select(origin);
         await auth.signIn();
-        await AsyncStorage.setItem('etos.expo.lastOrigin', origin.trim());
-        setMode('native'); setClient(createNativeChat(origin, auth));
+        if (mode === 'native' && client) {
+          if (active.current !== client) return;
+          client.controller.stop();
+        } else {
+          await forgetNativeTimeline(new URL(origin.trim()).origin);
+          await AsyncStorage.setItem('etos.expo.lastOrigin', origin.trim());
+        }
+        setMode('native'); replaceClient(createNativeChat(origin, auth));
       }
     } catch (e) {
       const code = (e as { code?: string }).code;
       setError(code === 'cancelled' ? '已取消登录。' : code === 'invalid_origin' ? '请输入完整的 HTTPS 服务地址。' : '登录未完成，请检查地址和网络后重试。');
     } finally { setConnecting(false); }
   };
-  const openLogin = () => { setSpaceOpen(false); client?.controller.stop(); setClient(null); setMode(null); setError(''); setText(''); };
+  const openLogin = () => { cancelRestore(); setSpaceOpen(false); client?.controller.stop(); replaceClient(null); setMode(null); setError(''); setText(''); };
   const loadOlder = async () => {
     if (historyLoading) return;
     historyAnchor.current?.cancel();
@@ -753,12 +778,13 @@ function AppContent() {
     finally { setHistoryLoading(false); }
   };
   const signOut = async () => {
+    cancelRestore();
     try {
       client?.controller.stop();
-      if (mode === 'native') { await auth.signOut(); await AsyncStorage.removeItem('etos.expo.lastOrigin'); }
+      if (mode === 'native') { await client?.controller.forgetLocal(); await auth.signOut(); await AsyncStorage.removeItem('etos.expo.lastOrigin'); }
       if (mode === 'web') await webAuth?.signOut();
-      setConfirmSignOut(false); setSpaceOpen(false); setClient(null); setMode(null); setAuthState('signed_out'); setText('');
-    } catch { setClient(null); setMode(null); setError('退出未完成，请重新登录后检查连接。'); setConfirmSignOut(false); }
+      setConfirmSignOut(false); setSpaceOpen(false); replaceClient(null); setMode(null); setAuthState('signed_out'); setText('');
+    } catch { replaceClient(null); setMode(null); setError('退出未完成，请重新登录后检查连接。'); setConfirmSignOut(false); }
   };
   const workspaceImages = snapshot?.view?.capabilities.workspaceImages === true;
   const messages = useMemo(() => snapshot ? visibleRowsFor(snapshot) : [], [snapshot]);
@@ -772,10 +798,10 @@ function AppContent() {
     const current = client.controller.scope(), operationId = item.operationId;
     return <View>
       {timeHeadings[item._id] && <View style={styles.timeHeading}><Text testID="chat-time-heading" style={[styles.timeHeadingText, { color: dark ? '#e1e4e8' : '#59616c', backgroundColor: dark ? 'rgba(35,39,45,0.85)' : 'rgba(245,247,250,0.9)' }]}>{timeHeadings[item._id]}</Text></View>}
-      <MessageBubble row={item} media={client.media} controller={client.controller} sessionId={sessionId} workspaceImages={workspaceImages} latestRef={index === messages.length - 1 ? latestRef : undefined} localImages={operationId ? localImages[operationId] : undefined} localFiles={operationId ? localFiles[operationId] : undefined} onOpenImage={openImage} onFavoriteImage={image => void favoriteImage(image)} favoriteBusy={favoriteBusy} onRemoteReady={operationId ? id => { if (active.current === client && current()) { if (imageViewerRef.current?.id === id && imageViewerRef.current.operationId === operationId && imageViewerRef.current.localUri) deferredImageRelease.current = { operationId, id }; else releaseLocalImage(operationId, id); } } : undefined} />
+      <MessageBubble row={item} media={client.media} controller={client.controller} mediaScope={mediaScope} workspaceImages={workspaceImages} latestRef={index === messages.length - 1 ? latestRef : undefined} localImages={operationId ? localImages[operationId] : undefined} localFiles={operationId ? localFiles[operationId] : undefined} onOpenImage={openImage} onFavoriteImage={image => void favoriteImage(image)} favoriteBusy={favoriteBusy} onRemoteReady={operationId ? id => { if (active.current === client && current()) { if (imageViewerRef.current?.id === id && imageViewerRef.current.operationId === operationId && imageViewerRef.current.localUri) deferredImageRelease.current = { operationId, id }; else releaseLocalImage(operationId, id); } } : undefined} />
     </View>;
-  }, [client, sessionId, workspaceImages, messages.length, timeHeadings, dark, localImages, localFiles, releaseLocalImage, openImage, favoriteImage, favoriteBusy]);
-  const currentAppearance = appearance?.client === client && appearance.sessionId === sessionId ? appearance : null;
+  }, [client, sessionId, mediaScope, workspaceImages, messages.length, timeHeadings, dark, localImages, localFiles, releaseLocalImage, openImage, favoriteImage, favoriteBusy]);
+  const currentAppearance = appearance?.client === client && appearance.mediaScope === mediaScope ? appearance : null;
   const title = currentAppearance?.name || snapshot?.view?.name || '聊天';
   const background = width > height ? currentAppearance?.landscape : currentAppearance?.portrait;
 
@@ -846,6 +872,7 @@ function AppContent() {
         </Surface></View>
         <View pointerEvents="box-none" style={[styles.chatAlerts, { top: insets.top + 70 }]}>
           {snapshot?.failure === 'access_denied' && <View style={styles.banner}><Text style={styles.errorText}>登录已失效，请重新连接。</Text><Button size="sm" onPress={openLogin}>重新登录</Button></View>}
+          {snapshot?.failure === 'reauthorization_required' && <View style={styles.banner}><Button size="sm" disabled={connecting} onPress={() => void connect()}>{connecting ? '正在连接…' : '重新登录'}</Button></View>}
           {snapshot?.failure === 'unavailable' && <Text style={[styles.bannerText, { color: muted }]}>连接已断开，正在重连…</Text>}
           {!!error && <View style={styles.chatError}><Text accessibilityRole="alert" style={styles.chatErrorText}>{error}</Text></View>}
         </View>
@@ -870,11 +897,12 @@ function AppContent() {
             <TimelineViewport>
               <FlashList<Row> key={sessionId ?? 'loading'} ref={messagesRef} data={messages} renderItem={renderMessage} keyExtractor={item => item._id}
                 maintainVisibleContentPosition={{ startRenderingFromBottom: true, autoscrollToBottomThreshold: 0.15 }}
+                scrollsToTop={false}
                 renderScrollComponent={iosChatKeyboard ? ChatKeyboardScroll : undefined}
                 contentContainerStyle={{ paddingTop: insets.top + 78, paddingBottom: iosChatKeyboard ? 0 : toolbarHeight + 20 }}
                 keyboardDismissMode="interactive" keyboardShouldPersistTaps="handled" onScrollBeginDrag={() => closeEmojiPanel(() => Keyboard.dismiss())}
                 onScroll={event => { const { contentOffset, contentSize, layoutMeasurement, contentInset } = event.nativeEvent; keyboardDiagnostic.record('scroll', { offset: Math.round(contentOffset.y), size: Math.round(contentSize.height), viewport: Math.round(layoutMeasurement.height), inset: Math.round(contentInset?.bottom ?? 0) }); if (!iosChatKeyboard) setShowScrollToBottom(contentSize.height - contentOffset.y - layoutMeasurement.height > 120); }} scrollEventThrottle={16}
-                ListHeaderComponent={snapshot?.before ? <View style={styles.history}><Button disabled={historyLoading} onPress={() => void loadOlder()}>{historyLoading ? '正在加载…' : '加载更早消息'}</Button></View> : null}
+                ListHeaderComponent={(snapshot?.localTimeline ? snapshot.localTimeline.hasOlder : snapshot?.before) ? <View style={styles.history}><Button disabled={historyLoading} onPress={() => void loadOlder()}>{historyLoading ? '正在加载…' : '加载更早消息'}</Button></View> : null}
                 ListEmptyComponent={<Text style={[styles.empty, { color: muted }]}>从一句问候开始吧</Text>} />
             </TimelineViewport>
             </View>
@@ -923,7 +951,7 @@ function AppContent() {
         </View>
         {searchOpen && sessionId && <ChatSearch key={sessionId} controller={client.controller} media={client.media} workspaceImages={snapshot?.view?.capabilities.workspaceImages === true} companionName={snapshot?.view?.name || '伙伴'} dark={dark} onClose={() => setSearchOpen(false)} />}
         {settingsOpen && sessionId && <ChatSettings key={sessionId} controller={client.controller} media={client.media} dark={dark} onClose={() => setSettingsOpen(false)} onBackgroundSaved={() => setAppearanceRevision(value => value + 1)} />}
-        {imageViewer && <ChatImageViewer key={sessionId} target={imageViewer} items={imageIndex >= 0 && imageGroup ? imageGroup : [imageViewer]} controller={client.controller} media={client.media} onClose={() => closeImage(imageViewer)} onNavigate={openImage} />}
+        {imageViewer && <ChatImageViewer key={sessionId} target={imageViewer} items={imageIndex >= 0 && imageGroup ? imageGroup : [imageViewer]} controller={client.controller} media={client.media} mediaScope={mediaScope} onClose={() => closeImage(imageViewer)} onNavigate={openImage} />}
         {!!favoriteNotice && <View pointerEvents="none" style={{ position: 'absolute', top: insets.top + 80, left: 0, right: 0, alignItems: 'center' }}><Text accessibilityRole="alert" style={{ color: '#fff', backgroundColor: '#30343a', borderRadius: 14, overflow: 'hidden', paddingHorizontal: 14, paddingVertical: 8 }}>{favoriteNotice}</Text></View>}
       </View>
     </View>

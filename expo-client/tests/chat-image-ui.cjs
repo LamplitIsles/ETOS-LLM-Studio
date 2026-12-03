@@ -7,7 +7,12 @@ const assert = require('node:assert/strict');
   const context = await isolatedContext(browser, { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
   const page = await context.newPage();
   const errors = [];
+  const photoRequests = [];
   page.on('pageerror', error => errors.push(error.message));
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (path.endsWith('/fixture-image') || path.includes('/fixture-image/')) photoRequests.push(path);
+  });
   try {
     await page.goto('http://127.0.0.1:8091/', { waitUntil: 'domcontentloaded', timeout: 60000 });
     const mine = page.getByTestId('message-user').filter({ hasText: '看到这张风景图' });
@@ -19,11 +24,14 @@ const assert = require('node:assert/strict');
     assert.ok(a.x > b.x && Math.abs(a.height - 120) < 2 && Math.abs(b.height - 120) < 2, 'images use the appropriate side and dimensions');
     const image = theirs.locator('img[alt="聊天图片"]');
     await image.waitFor();
+    assert.match(await image.getAttribute('src'), /^data:image\/webp;/);
+    assert.deepEqual(photoRequests, ['/api/image-thumbnails/chat/fixture-image']);
     assert.equal(await image.evaluate(node => getComputedStyle(node.parentElement).borderRadius), '12px');
     await theirs.getByRole('button', { name: '查看图片' }).click();
     const viewer = page.getByTestId('chat-image-viewer');
     await viewer.waitFor();
     await viewer.locator('img[alt="图片原图"]').first().waitFor({ timeout: 10000 });
+    assert.deepEqual(photoRequests, ['/api/image-thumbnails/chat/fixture-image', '/api/chat/media/fixture-image/original']);
     await page.emulateMedia({ colorScheme: 'dark' });
     await page.waitForFunction(() => { let node = document.querySelector('[data-testid="chat-image-viewer"]'); while (node) { if (getComputedStyle(node).backgroundColor === 'rgb(48, 52, 58)') return true; node = node.parentElement; } return false; });
     await page.emulateMedia({ colorScheme: 'light' });

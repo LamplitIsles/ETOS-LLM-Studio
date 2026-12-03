@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createFixture } from './fixtures/fixture';
-import { loadImage, webTransport } from '../src/cfl/transport';
+import { loadImage, nativeTransport, webTransport, MAX_THUMBNAIL_BYTES } from '../src/cfl/transport';
 import { ChatController, type ChatPort, type Pending, type PendingStore } from '../src/cfl/chat';
 import type { ChatView } from '../vendor/contracts/src/index';
 
@@ -22,27 +22,68 @@ test('lost admission is persisted and reconciled by lookup, never resubmitted', 
   await c.start(); await c.send('hello'); assert.equal(entries.length, 1); await c.reconcile(); assert.equal(entries[0]?.state, 'submitted'); assert.equal(sends, 1); assert.ok(lookups >= 1);
   const scope = c.scope(); update(view('other'));  assert.equal(scope(), false); assert.equal(c.snapshot().pending.length, 0); c.stop();
 });
-test('media fallback rejects missing and stale session responses', async () => {
+test('original media rejects missing and stale session responses', async () => {
   let active = true, calls = 0;
   const media = { origin: 'test', async read() { calls++; return new Response(null, { status: 404 }); } };
-  await assert.rejects(loadImage(media, 'image', () => active), /missing/); assert.equal(calls, 2);
+  await assert.rejects(loadImage(media, 'image', () => active), /missing/); assert.equal(calls, 1);
   const stale = { origin: 'test', async read() { active = false; return new Response(null, { status: 404 }); } };
   await assert.rejects(loadImage(stale, 'image', () => active), /session_changed/);
 });
-test('web image preview and original use browser cache policy and same-origin authentication', async t => {
+test('web original images use browser cache policy and same-origin authentication', async t => {
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
   t.after(() => { if (previous) Object.defineProperty(globalThis, 'window', previous); else Reflect.deleteProperty(globalThis, 'window'); });
   Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: { origin: 'https://fixture.invalid' } } });
   const requests: { url: string; init?: RequestInit }[] = [];
   t.mock.method(globalThis, 'fetch', async (url: string | URL | Request, init?: RequestInit) => {
     requests.push({ url: String(url), init });
-    return requests.length === 1 ? new Response(null, { status: 404 }) : new Response(new Uint8Array([1]), { headers: { 'content-type': 'image/png' } });
+    return new Response(new Uint8Array([1]), { headers: { 'content-type': 'image/png' } });
   });
   assert.equal((await loadImage(webTransport('https://fixture.invalid'), 'image', () => true)).contentType, 'image/png');
-  assert.deepEqual(requests.map(request => request.url), ['https://fixture.invalid/api/chat/media/image/preview', 'https://fixture.invalid/api/chat/media/image/original']);
+  assert.deepEqual(requests.map(request => request.url), ['https://fixture.invalid/api/chat/media/image/original']);
   for (const request of requests) {
     assert.equal(request.init?.cache, undefined); assert.equal(request.init?.credentials, 'same-origin'); assert.equal(request.init?.redirect, 'error');
   }
+});
+test('chat thumbnails use the same-origin authenticated WebP route without fallback', async () => {
+  const calls: { url: string; init?: RequestInit }[] = [];
+  const transport = nativeTransport('https://fixture.invalid', { async tokenFor() { return 'fixture-token'; } } as never, async (input, init) => {
+    calls.push({ url: String(input), init });
+    return new Response(new Uint8Array([1]), { headers: { 'content-type': 'image/webp' } });
+  });
+  assert.equal((await loadImage(transport, 'photo_1', () => true, 'thumbnail')).contentType, 'image/webp');
+  assert.equal(calls[0].url, 'https://fixture.invalid/api/image-thumbnails/chat/photo_1');
+  assert.equal(new Headers(calls[0].init?.headers).get('authorization'), 'Bearer fixture-token');
+  assert.equal(new Headers(calls[0].init?.headers).get('origin'), 'https://fixture.invalid');
+  assert.equal(calls[0].init?.redirect, 'error'); assert.equal(calls[0].init?.credentials, 'omit');
+  await assert.rejects(transport.read('https://other.invalid/api/image-thumbnails/chat/photo_1'), /invalid_media/);
+  const paths: string[] = [];
+  const missing = { origin: 'fixture', async read(path: string) { paths.push(path); return new Response(null, { status: 404 }); } };
+  await assert.rejects(loadImage(missing, 'photo_1', () => true, 'thumbnail'), /missing/);
+  assert.deepEqual(paths, ['/api/image-thumbnails/chat/photo_1']);
+  const denied = { origin: 'fixture', async read() { return new Response(null, { status: 403 }); } };
+  await assert.rejects(loadImage(denied, 'photo_1', () => true, 'thumbnail'), /access_denied/);
+});
+test('web chat thumbnail requests retain same-origin credentials', async t => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  t.after(() => { if (previous) Object.defineProperty(globalThis, 'window', previous); else Reflect.deleteProperty(globalThis, 'window'); });
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: { origin: 'https://fixture.invalid' } } });
+  let requested = '', options: RequestInit | undefined;
+  t.mock.method(globalThis, 'fetch', async (url: string | URL | Request, init?: RequestInit) => {
+    requested = String(url); options = init;
+    return new Response(new Uint8Array([1]), { headers: { 'content-type': 'image/webp' } });
+  });
+  assert.equal((await loadImage(webTransport('https://fixture.invalid'), 'photo', () => true, 'thumbnail')).contentType, 'image/webp');
+  assert.equal(requested, 'https://fixture.invalid/api/image-thumbnails/chat/photo');
+  assert.equal(options?.credentials, 'same-origin'); assert.equal(options?.redirect, 'error');
+});
+test('chat thumbnails reject wrong types, oversized bodies and stale scopes', async () => {
+  const response = (type: string, size: number) => ({ origin: 'fixture', async read() { return new Response(new Uint8Array(size), { headers: { 'content-type': type } }); } });
+  assert.equal((await loadImage(response('image/webp', MAX_THUMBNAIL_BYTES), 'photo', () => true, 'thumbnail')).bytes.length, MAX_THUMBNAIL_BYTES);
+  await assert.rejects(loadImage(response('image/webp', MAX_THUMBNAIL_BYTES + 1), 'photo', () => true, 'thumbnail'), /invalid_media/);
+  await assert.rejects(loadImage(response('image/png', 1), 'photo', () => true, 'thumbnail'), /invalid_media/);
+  let active = true;
+  const stale = { origin: 'fixture', async read() { active = false; return new Response(new Uint8Array([1]), { headers: { 'content-type': 'image/webp' } }); } };
+  await assert.rejects(loadImage(stale, 'photo', () => active, 'thumbnail'), /session_changed/);
 });
 test('a delayed history page cannot enter a different session', async () => {
   let changed = (_: ChatView) => {}; let resolve!: (value: { messages: []; before: null }) => void;

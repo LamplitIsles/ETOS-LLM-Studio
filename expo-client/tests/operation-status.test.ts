@@ -62,12 +62,13 @@ test('in-flight outcome returns unknown on session change or stop, and queued se
 });
 
 test('late journal reads and storage errors cannot unlock a stale operation', async () => {
-  let changed!: (v: ChatView) => void, finish!: (entries: Pending[]) => void, delayed = false, broken = false;
+  let changed!: (v: ChatView) => void, finish!: (entries: Pending[]) => void, signalRead!: () => void, delayed = false, broken = false;
+  const reading = new Promise<void>(resolve => { signalRead = resolve; });
   const entry: Pending = { ...identity, text: 'hello', createdAt: 1, state: 'submitted', attempt: 1, deliveryVersion: 2 };
-  const store: PendingStore = { async load() { if (broken) throw Error('storage failure'); return delayed ? new Promise<Pending[]>(r => { finish = r; }) : [entry]; }, async save() {} };
+  const store: PendingStore = { async load() { if (broken) throw Error('storage failure'); return delayed ? new Promise<Pending[]>(r => { finish = r; signalRead(); }) : [entry]; }, async save() {} };
   const port: ChatPort = { async history() { return { messages: [], before: null }; }, async submit() { throw Error('unused'); }, async lookup() { return null; }, close() {} };
   const c = new ChatController(identity.origin, async () => ({ close() {} }) as WebSocket, store, () => id, async (_, fn) => { changed = fn; fn(view()); return port; });
-  await c.start(); delayed = true; const status = c.operationStatus(identity); changed(view('B')); finish([entry]);
+  await c.start(); delayed = true; const status = c.operationStatus(identity); await reading; changed(view('B')); finish([entry]);
   assert.equal(await status, 'unknown'); changed(view('A')); broken = true;
   assert.equal(await c.operationStatus(identity), 'unknown'); c.stop();
 });

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { ChatController, type ChatPort } from '../src/cfl/chat';
 import { recentStickers, recentStickerIdentity, resolveRecentSticker } from '../src/cfl/recent-stickers';
 import { StickerClient } from '../src/cfl/stickers';
+import { TimelineSource } from '../src/cfl/livestore/source';
+import type { SyncRow } from '../src/cfl/livestore/recent';
 import { createFixture } from './fixtures/fixture';
 import type { ApiTransport } from '../src/cfl/transport';
 import type { ChatMessage, ChatView } from '../vendor/contracts/src/index';
@@ -81,5 +83,30 @@ test('loading older history adds both sides without duplicating an overlapping m
     await controller.loadOlder();
     assert.deepEqual(recentStickers(controller)!.items.map(i => i.id), ['b', 'a']);
     assert.equal(recentStickers(controller)!.items[1].image.attachmentId, 'image-older');
+  } finally { controller.stop(); }
+});
+
+test('loading older local timeline rows adds observed stickers without the old history RPC', async () => {
+  const fixture = createFixture(), sessionId = fixture.read().sessionId;
+  const old = message('older', 'user', 'a', 'a', 1), latest = message('newer', 'agent', 'b', 'b', 100);
+  const toRow = (item: ChatMessage, index: number): SyncRow => ({ id: JSON.stringify([sessionId, item.id, -1]), sessionId, messageId: item.id,
+    orderKey: String(index).padStart(5, '0'), segmentIndex: -1, createdAt: item.createdAt, turnId: null, operationId: null,
+    role: item.role, text: item.text, renderJson: JSON.stringify(item.images ? { images: item.images } : {}) });
+  const rows = [toRow(old, 0), ...Array.from({ length: 30 }, (_, i) => toRow({ id: `plain${i}`, role: 'user', text: 'x', createdAt: i + 2, operationId: null, turnId: null }, i + 1)), toRow(latest, 31)];
+  let historyCalls = 0;
+  const timeline = new TimelineSource({ async load() { return null; }, async save() {}, async clear() {}, async denied() {},
+    async recent() { return { sessionId, generation: 'g', storeId: 's', rows: rows.slice(-30), truncated: true }; },
+    async open() { return { watch(limit, update) { update([...rows].reverse().slice(0, limit + 1)); return () => {}; }, watchOperations() { return () => {}; }, hasOperation() { return false; }, contains(values) { return values.every(value => rows.some(row => row.id === value.id)); }, async close() {} }; } });
+  const port: ChatPort = { ...fixture.port, async history() { historyCalls++; throw Error('old history used'); } };
+  const controller = new ChatController('fixture://local', async () => ({ close() {} }) as WebSocket, { async load() { return []; }, async save() {} }, () => '00000000-0000-4000-8000-000000000001', async (_, update) => { update(fixture.read()); return port; }, undefined, timeline);
+  await controller.start(); await new Promise<void>(resolve => setImmediate(resolve)); await new Promise<void>(resolve => setImmediate(resolve));
+  try {
+    assert.deepEqual(recentStickers(controller)!.items.map(item => item.id), ['b']);
+    await controller.loadOlder();
+    const recent = recentStickers(controller)!;
+    assert.deepEqual(recent.items.map(item => item.id), ['b', 'a']);
+    assert.equal(recent.items[1].image.attachmentId, 'image-older');
+    assert.deepEqual(recentStickerIdentity(controller, recent, recent.items[1]), { id: 'a', version: version('a') });
+    assert.equal(historyCalls, 0);
   } finally { controller.stop(); }
 });

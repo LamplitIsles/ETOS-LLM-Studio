@@ -3,7 +3,7 @@ import type { AttachmentDraft } from '../cfl/drafts';
 import type { TimelineRow } from './timelineRows';
 
 export type LocalImagePreview = { attachmentId: string; draft?: AttachmentDraft };
-export type ImageViewerTarget = { id: string; key: string; operationId?: string; localUri?: string };
+export type ImageViewerTarget = { id: string; key: string; operationId?: string; localUri?: string; gif?: true };
 type ImageItem = { image?: ImageRef; local?: LocalImagePreview };
 
 export function imageItemsFor(row: TimelineRow, localImages?: readonly LocalImagePreview[]): ImageItem[] {
@@ -16,7 +16,8 @@ export function imageItemsFor(row: TimelineRow, localImages?: readonly LocalImag
 
 export function imageTarget(row: TimelineRow, item: ImageItem): ImageViewerTarget {
   const id = item.image?.attachmentId ?? item.local!.attachmentId;
-  return { id, key: JSON.stringify([row._id, id]), operationId: row.operationId, localUri: item.local?.draft?.uri };
+  const gif = item.image?.mediaType === 'image/gif';
+  return { id, key: JSON.stringify([row._id, id]), operationId: row.operationId, localUri: item.local?.draft?.uri, ...(gif ? { gif: true } : {}) };
 }
 
 /** A gap separates ranges whose relative order has not been established. */

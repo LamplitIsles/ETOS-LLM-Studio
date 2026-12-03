@@ -8,14 +8,15 @@ import { FullSheet } from './FullSheet';
 import { useAppearance } from './appearance';
 import type { ImageViewerTarget } from './chatImageGallery';
 
-function useViewerImage(target: ImageViewerTarget, controller: ChatController, media: ApiTransport, thumbnail: boolean) {
+function useViewerImage(target: ImageViewerTarget, controller: ChatController, media: ApiTransport, thumbnail: boolean, mediaReady: boolean) {
+  const variant = thumbnail && !target.gif ? 'thumbnail' : 'original';
   const [image, setImage] = useState<{ key: string; uri: string | null; failed: boolean }>({ key: target.key, uri: target.localUri ?? null, failed: false });
   useEffect(() => {
     if (target.localUri) { setImage({ key: target.key, uri: target.localUri, failed: false }); return; }
+    setImage({ key: target.key, uri: null, failed: false });
+    if (!mediaReady) return;
     const current = controller.scope(), abort = new AbortController();
     let active = true;
-    setImage({ key: target.key, uri: null, failed: false });
-    const variant = thumbnail ? 'preview' : 'original';
     void controller.readImage(media, target.id, () => active && current(), variant, abort.signal).then(result => {
       if (!active || !current()) return;
       let binary = '';
@@ -23,12 +24,12 @@ function useViewerImage(target: ImageViewerTarget, controller: ChatController, m
       setImage({ key: target.key, uri: `data:${result.contentType};base64,${btoa(binary)}`, failed: false });
     }).catch(() => { if (active && current()) setImage({ key: target.key, uri: null, failed: true }); });
     return () => { active = false; abort.abort(); };
-  }, [controller, media, target.id, target.key, target.localUri, thumbnail]);
+  }, [controller, media, target.id, target.key, target.localUri, variant, mediaReady]);
   return image.key === target.key ? image : { uri: null, failed: false };
 }
 
-function PhotoPage({ target, controller, media, width, height, dark, active }: { target: ImageViewerTarget; controller: ChatController; media: ApiTransport; width: number; height: number; dark: boolean; active: boolean }) {
-  const image = useViewerImage(target, controller, media, false);
+function PhotoPage({ target, controller, media, mediaReady, width, height, dark, active }: { target: ImageViewerTarget; controller: ChatController; media: ApiTransport; mediaReady: boolean; width: number; height: number; dark: boolean; active: boolean }) {
+  const image = useViewerImage(target, controller, media, false, mediaReady);
   return <View style={{ width, flex: 1 }} accessibilityElementsHidden={!active} importantForAccessibility={active ? 'auto' : 'no-hide-descendants'}>
     {image.uri ? <ScrollView key={target.key} style={{ flex: 1 }} contentContainerStyle={{ flexGrow: 1, alignItems: 'center', justifyContent: 'center' }} minimumZoomScale={1} maximumZoomScale={4} centerContent>
       <Image accessibilityLabel="图片原图" source={{ uri: image.uri }} resizeMode="contain" style={{ width, height }} />
@@ -36,16 +37,17 @@ function PhotoPage({ target, controller, media, width, height, dark, active }: {
   </View>;
 }
 
-function PhotoThumbnail({ target, controller, media, selected, index, onSelect }: { target: ImageViewerTarget; controller: ChatController; media: ApiTransport; selected: boolean; index: number; onSelect: () => void }) {
-  const image = useViewerImage(target, controller, media, true);
+function PhotoThumbnail({ target, controller, media, mediaReady, selected, index, onSelect }: { target: ImageViewerTarget; controller: ChatController; media: ApiTransport; mediaReady: boolean; selected: boolean; index: number; onSelect: () => void }) {
+  const image = useViewerImage(target, controller, media, true, mediaReady);
   return <Pressable accessibilityRole="button" accessibilityLabel={`查看第 ${index + 1} 张图片`} accessibilityState={{ selected }} aria-pressed={selected} onPress={onSelect} style={{ width: 48, height: 48, padding: 2, borderRadius: 8, borderWidth: 2, borderColor: selected ? '#4d79ad' : 'transparent' }}>
     {image.uri ? <Image source={{ uri: image.uri }} accessibilityElementsHidden importantForAccessibility="no-hide-descendants" resizeMode="cover" style={{ width: 40, height: 40, borderRadius: 4 }} /> : <View style={{ width: 40, height: 40, borderRadius: 4, backgroundColor: '#8d929a' }} />}
   </Pressable>;
 }
 
-export function ChatImageViewer({ target, items, controller, media, onClose, onNavigate }: {
-  target: ImageViewerTarget; items: ImageViewerTarget[]; controller: ChatController; media: ApiTransport; onClose: () => void; onNavigate: (target: ImageViewerTarget) => void;
+export function ChatImageViewer({ target, items, controller, media, mediaScope, onClose, onNavigate }: {
+  target: ImageViewerTarget; items: ImageViewerTarget[]; controller: ChatController; media: ApiTransport; mediaScope: string | null; onClose: () => void; onNavigate: (target: ImageViewerTarget) => void;
 }) {
+  const mediaReady = mediaScope !== null;
   const [open, setOpen] = useState(true);
   const [viewportHeight, setViewportHeight] = useState(0);
   const pager = useRef<FlatList<ImageViewerTarget>>(null);
@@ -76,10 +78,10 @@ export function ChatImageViewer({ target, items, controller, media, onClose, onN
         initialScrollIndex={selectedIndex} getItemLayout={getPageLayout} windowSize={3} initialNumToRender={3} maxToRenderPerBatch={3}
         scrollEventThrottle={16} onMomentumScrollEnd={event => selectPage(event.nativeEvent.contentOffset.x)}
         onScroll={Platform.OS === 'web' ? event => { const offset = event.nativeEvent.contentOffset.x; if (webScrollTimer.current) clearTimeout(webScrollTimer.current); webScrollTimer.current = setTimeout(() => { webScrollTimer.current = null; selectPage(offset); }, 160); } : undefined}
-        renderItem={({ item }) => <PhotoPage target={item} controller={controller} media={media} width={width} height={Math.max(1, (viewportHeight || height - 180) - (showThumbnails ? 108 : 44))} dark={dark} active={item.key === target.key} />} />
+        renderItem={({ item }) => <PhotoPage key={mediaScope} target={item} controller={controller} media={media} mediaReady={mediaReady} width={width} height={Math.max(1, (viewportHeight || height - 180) - (showThumbnails ? 108 : 44))} dark={dark} active={item.key === target.key} />} />
       {showThumbnails && <FlatList ref={thumbnails} testID="chat-image-thumbnails" style={{ flexGrow: 0, height: 64 }} contentContainerStyle={{ alignItems: 'center', gap: 4, paddingHorizontal: Math.max(0, (width - items.length * 52 + 4) / 2) }} data={items} horizontal showsHorizontalScrollIndicator={false}
         keyExtractor={item => item.key} getItemLayout={getThumbLayout} windowSize={3} initialNumToRender={7} maxToRenderPerBatch={7}
-        renderItem={({ item, index }) => <PhotoThumbnail target={item} controller={controller} media={media} selected={item.key === target.key} index={index} onSelect={() => { if (item.key !== target.key) onNavigate(item); }} />} />}
+        renderItem={({ item, index }) => <PhotoThumbnail key={mediaScope} target={item} controller={controller} media={media} mediaReady={mediaReady} selected={item.key === target.key} index={index} onSelect={() => { if (item.key !== target.key) onNavigate(item); }} />} />}
     </View></RNHostView>
   </FullSheet>;
 }

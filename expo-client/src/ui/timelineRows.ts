@@ -1,4 +1,5 @@
 import type { ChatMessage, FileRef, ImageRef } from '../../vendor/contracts/src/index';
+import { storedTimelineRow } from './storedTimelineRow';
 import { isReplySource } from '../../vendor/contracts/src/reply-ranges';
 import type { ChatControllerSnapshot, ChatSnapshot, SendPlacement } from '../cfl/chat';
 
@@ -6,6 +7,11 @@ export type TimelineRow = { _id: string; text: string; createdAt: number; user: 
 
 /** Show only the source ranges published by the host, using the same keys for preview and history. */
 export function rowsFor(snapshot: ChatSnapshot): TimelineRow[] {
+  if (snapshot.localTimeline) {
+    const { rows, sessionId } = snapshot.localTimeline;
+    const confirmed = rows.map(storedTimelineRow);
+    return insertPending(snapshot, sessionId, confirmed, new Set(rows.map(row => row.operationId)), new Set(confirmed.map(row => row._id)));
+  }
   const all = [...snapshot.history, ...(snapshot.view?.messages ?? [])];
   const ids = new Set<string>();
   const operationIds = new Set(all.map(message => message.operationId).filter(Boolean));
@@ -43,6 +49,11 @@ export function rowsFor(snapshot: ChatSnapshot): TimelineRow[] {
     previewKey = projected[0]?._id;
     rows.splice(index < 0 ? rows.length : index, 0, ...projected);
   }
+  return insertPending(snapshot, sessionId, rows, operationIds, historyKeys, previewKey);
+}
+
+function insertPending(snapshot: ChatSnapshot, sessionId: string, rows: TimelineRow[], operationIds: ReadonlySet<string | null | undefined>, historyKeys: ReadonlySet<string>, previewKey?: string): TimelineRow[] {
+  const userOperationKey = (operationId: string) => JSON.stringify(['user', sessionId, operationId]);
   const tails = new Map<string | null, string>();
   for (const item of snapshot.pending) {
     if (operationIds.has(item.operationId)) continue;
@@ -66,7 +77,7 @@ export function rowsFor(snapshot: ChatSnapshot): TimelineRow[] {
 /** Display previously observed ranges without implying the gaps are continuous. */
 export function visibleRowsFor(snapshot: ChatControllerSnapshot): TimelineRow[] {
   const current = rowsFor(snapshot);
-  if (!snapshot.view || !snapshot.detached.length) return current;
+  if (snapshot.localTimeline || !snapshot.view || !snapshot.detached.length) return current;
   const ids = new Set([...snapshot.history, ...snapshot.view.messages].map(message => message.id));
   if (snapshot.connection === 'online' && snapshot.view.streamingReply) ids.add(snapshot.view.streamingReply.id);
   const operations = new Set([...snapshot.history, ...snapshot.view.messages].map(message => message.operationId).filter(Boolean));

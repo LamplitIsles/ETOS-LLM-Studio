@@ -51,6 +51,10 @@ iOS 使用 React Native ScrollView 的缩放属性；Web 尚未实现双指或�
 
 项目已为 npm 12 授权固定版本 `react-native-enriched-markdown@1.2.0-nightly-20261109-ca015bcac` 所需的安装脚本。使用环境代理下载该库的原生资源时，Node 需启用环境代理，可运行 `NODE_USE_ENV_PROXY=1 npm ci`。
 
+`npm ci` 从仓库内的 `vendor/livestore-adapter-expo-0.5.1-etos34.0.tgz` 安装 Expo adapter。该包以 Apache-2.0 的上游 0.5.1 为基础，编入 [fork 提交 `7a9fffe`](https://code.sfang.space/LamplitIsles/livestore-contrib/commit/7a9fffe7214016a44a9da2d149135db1a80e256f) 的 SQLite 对象导入修复。压缩包的 SHA-256 是 `b474710bdb6313c2db8a21b5793cb25ef3c92378f01c63d1a979c966d7bbae85`，npm 完整性校验值记录在锁文件中。
+
+LiveStore 0.5.1 的 Expo adapter 仍声明旧版 `expo-sqlite` 和 `expo-application`，项目使用 SDK 58 对应版本，`.npmrc` 暂设 `legacy-peer-deps` 以免安装第二份原生模块；`npm ls` 会将这两个 peer 标为不兼容。升级 LiveStore 时应重新核对并移除此设置。Metro 通过 Expo Crypto 为 LiveStore 的 Nano ID 提供安全随机数。
+
 首次或原生工程需要更新时，在 `expo-client` 运行 `npm run ios:prepare`。它生成 iOS 工程并安装 Pods，不清理缓存。本地使用 `PATH` 中选定的 Ruby 3.3.x；找不到 Ruby 或版本不符时直接失败。脚本不主动修改全局 Ruby、mise 或其他项目。
 
 首次准备 gem 需要联网并占用磁盘，依赖和缓存写入此工作区的 `.expo/etos-ruby-tools`；依赖齐全时复用缓存，缺失时重新安装。gem 和 Bundler 环境只作用于准备 Pods 的子进程。

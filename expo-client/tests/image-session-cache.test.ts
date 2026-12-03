@@ -42,7 +42,7 @@ const png = (bytes: Uint8Array = new Uint8Array([1])) => new Response(new Uint8A
 
 test('test-owned HTTP host sees one GET after remount; variants remain distinct', async () => {
   let requests = 0;
-  const server = createServer((_req, res) => { requests++; res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' }); res.end(Buffer.from([1, 2])); });
+  const server = createServer((req, res) => { requests++; res.writeHead(200, { 'content-type': req.url === '/api/image-thumbnails/chat/id' ? 'image/webp' : 'image/png', 'cache-control': 'no-store' }); res.end(Buffer.from([1, 2])); });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const address = server.address(); if (!address || typeof address === 'string') throw Error('invalid test host');
   const origin = `http://127.0.0.1:${address.port}`;
@@ -52,7 +52,8 @@ test('test-owned HTTP host sees one GET after remount; variants remain distinct'
     await controller.readImage(media, 'id', () => true, 'original');
     await controller.readImage(media, 'id', () => true, 'original');
     assert.equal(requests, 1);
-    await controller.readImage(media, 'id', () => true, 'preview'); assert.equal(requests, 2);
+    assert.equal((await controller.readImage(media, 'id', () => true, 'thumbnail')).contentType, 'image/webp');
+    await controller.readImage(media, 'id', () => true, 'thumbnail'); assert.equal(requests, 2);
   } finally { controller.stop(); await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
 });
 
@@ -82,6 +83,25 @@ test('concurrent consumers coalesce; last abort cancels underlying request and d
     const c = new AbortController(); const stale = controller.readImage(media, 'other', () => true, 'original', c.signal); c.abort(); await assert.rejects(stale, /aborted/); assert.equal(requests[1].signal?.aborted, true);
     const fresh = controller.readImage(media, 'other', () => true, 'original'); requests[1].resolve(png(new Uint8Array([3]))); requests[2].resolve(png(new Uint8Array([4])));
     assert.equal((await fresh).bytes[0], 4); assert.equal((await controller.readImage(media, 'other', () => true, 'original')).bytes[0], 4);
+  } finally { controller.stop(); }
+});
+
+test('thumbnail requests coalesce, cancel and remain isolated across session changes', async () => {
+  const { controller, initial, update } = await controllable();
+  const requests: { resolve(value: Response): void; signal?: AbortSignal | null }[] = [];
+  const media: MediaTransport = { origin: 'fixture://local', read(_path, init) { return new Promise(resolve => requests.push({ resolve, signal: init?.signal })); } };
+  try {
+    const a = new AbortController(), b = new AbortController();
+    const first = controller.readImage(media, 'photo', () => true, 'thumbnail', a.signal);
+    const second = controller.readImage(media, 'photo', () => true, 'thumbnail', b.signal);
+    assert.equal(requests.length, 1); a.abort(); await assert.rejects(first, /aborted/); assert.equal(requests[0].signal?.aborted, false);
+    b.abort(); await assert.rejects(second, /aborted/); assert.equal(requests[0].signal?.aborted, true);
+    const stale = controller.readImage(media, 'photo', () => true, 'thumbnail');
+    update({ ...initial, sessionId: 'other' }); await assert.rejects(stale, /session_changed/);
+    requests[1].resolve(new Response(new Uint8Array([1]), { headers: { 'content-type': 'image/webp' } }));
+    const fresh = controller.readImage(media, 'photo', () => true, 'thumbnail');
+    requests[2].resolve(new Response(new Uint8Array([2]), { headers: { 'content-type': 'image/webp' } }));
+    assert.equal((await fresh).bytes[0], 2);
   } finally { controller.stop(); }
 });
 

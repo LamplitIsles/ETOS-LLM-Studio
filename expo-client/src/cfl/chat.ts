@@ -1,6 +1,8 @@
 import { openChat } from '../../vendor/contracts/src/client';
 import { validateReceipt, validateSubmission, validate, validateSearchInput, validateSearchResult, validateSearchReadResult, SearchReadInputSchema, type SearchResult, type SearchReadResult, type ChatView, type ChatMessage, type HistoryPage, type Receipt, type ImageRef, type FileRef } from '../../vendor/contracts/src/index';
-import { type MediaTransport, type ImageData } from './transport';
+import { type ChatImageVariant, type MediaTransport, type ImageData } from './transport';
+import type { LocalTimeline, StoredChatRow } from './livestore/timeline';
+import type { TimelineSource } from './livestore/source';
 import { ImageSessionCache } from './image-session-cache';
 
 /** Opaque timeline row key captured by the caller at the explicit send gesture. */
@@ -23,8 +25,11 @@ function normalizePending(entry: Pending): Pending {
   return { ...rest, state: 'unknown', deliveryVersion: 2 };
 }
 export interface PendingStore { load(origin: string): Promise<Pending[]>; save(origin: string, entries: Pending[]): Promise<void> }
+const confirmedOperation = (row: StoredChatRow) => row.role === 'user' && row.segmentIndex === -1 && row.operationId !== null && row.messageId === row.operationId ? row.operationId : null;
+type JournalQueue = { tail: Promise<void>; uncertain: boolean };
+const journalWork = new WeakMap<PendingStore, Map<string, JournalQueue>>();
 export type ChatPort = Pick<Awaited<ReturnType<typeof openChat>>, 'history' | 'submit' | 'lookup' | 'close'> & Partial<Pick<Awaited<ReturnType<typeof openChat>>, 'search' | 'searchRead'>>;
-export type ChatSnapshot = { connection: 'offline' | 'connecting' | 'online'; failure: 'access_denied' | 'unavailable' | null; view: ChatView | null; history: ChatMessage[]; before: string | null; pending: Pending[] };
+export type ChatSnapshot = { localTimeline?: LocalTimeline; connection: 'offline' | 'connecting' | 'online'; failure: 'access_denied' | 'reauthorization_required' | 'unavailable' | null; view: ChatView | null; history: ChatMessage[]; before: string | null; pending: Pending[] };
 export type DeepReadonly<T> = T extends readonly (infer U)[] ? readonly DeepReadonly<U>[] : T extends object ? { readonly [K in keyof T]: DeepReadonly<T[K]> } : T;
 /** Separate ranges are ordered by observation, not proof of their relative timeline positions. */
 export type DetachedRange = { readonly id: number; readonly messages: readonly DeepReadonly<ChatMessage>[] };
@@ -93,25 +98,54 @@ export class ChatController {
     this.work = task.then(() => {}, () => {});
     return task;
   }
+  private journalState() {
+    let byOrigin = journalWork.get(this.store);
+    if (!byOrigin) { byOrigin = new Map(); journalWork.set(this.store, byOrigin); }
+    let state = byOrigin.get(this.origin);
+    if (!state) { state = { tail: Promise.resolve(), uncertain: false }; byOrigin.set(this.origin, state); }
+    return { byOrigin, state };
+  }
+  private journal<T>(action: () => Promise<T>): Promise<T> {
+    const { byOrigin, state } = this.journalState();
+    const task = state.tail.then(action);
+    const done = task.then(() => {}, () => {});
+    state.tail = done;
+    void done.then(() => { if (!state.uncertain && byOrigin.get(this.origin) === state && state.tail === done) byOrigin.delete(this.origin); });
+    return task;
+  }
   private preparations = new Set<AbortController>();
   private cancelPreparations() { for (const item of this.preparations) item.abort(); this.preparations.clear(); }
   private revision = 0;
+  private sessionRevision = 0;
   private port: ChatPort | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private reconcileTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped = true;
+  private localDurable = false;
   private listeners = new Set<(state: ChatControllerSnapshot) => void>();
   private entries: Pending[] = [];
   private journalUncertain = false;
-  private async saveEntries(entries: Pending[]) {
-    if (this.journalUncertain) throw new Error('journal_uncertain');
+  private async writeEntries(entries: Pending[]) {
+    if (this.journalUncertain || this.journalState().state.uncertain) throw new Error('journal_uncertain');
     try { await this.store.save(this.origin, entries); }
-    catch (error) { this.journalUncertain = true; throw error; }
+    catch (error) { this.journalUncertain = true; this.journalState().state.uncertain = true; throw error; }
+  }
+  private saveEntries(entries: Pending[]) { return this.journal(() => this.writeEntries(entries)); }
+  // AsyncStorage has no conditional write: a scope change during a write needs
+  // a second write, so a process death between them cannot be made atomic here.
+  private saveScopedEntries(next: Pending[], previous: Pending[], current: () => boolean, commit: () => void) {
+    return this.journal(async () => {
+      if (!current()) return false;
+      await this.writeEntries(next);
+      if (current()) { commit(); return true; }
+      await this.writeEntries(previous);
+      return false;
+    });
   }
   private state: ChatControllerSnapshot = { connection: 'offline', failure: null, view: null, history: [], before: null, pending: [], detached: Object.freeze([]) };
-  constructor(readonly origin: string, private socket: SocketFactory, private store: PendingStore, private uuid: () => string, private open: OpenPort = openChat, private checkAuthorization?: () => Promise<boolean>) {}
+  constructor(readonly origin: string, private socket: SocketFactory, private store: PendingStore, private uuid: () => string, private open: OpenPort = openChat, private checkAuthorization?: () => Promise<boolean>, private timeline?: TimelineSource) {}
   snapshot() { return this.state; }
-  readImage(media: MediaTransport, id: string, active: () => boolean, variant: 'preview' | 'original' = 'preview', signal?: AbortSignal): Promise<ImageData> {
+  readImage(media: MediaTransport, id: string, active: () => boolean, variant: ChatImageVariant = 'original', signal?: AbortSignal): Promise<ImageData> {
     const scope = this.scope();
     const sessionId = this.state.view?.sessionId;
     if (this.state.failure === 'access_denied') return Promise.reject(new Error('access_denied'));
@@ -157,20 +191,34 @@ export class ChatController {
   async operationStatus(identity: OperationIdentity): Promise<OperationState> {
     if (identity.origin !== this.origin || this.stopped || this.state.view?.sessionId !== identity.sessionId) return 'unknown';
     const current = this.scope();
-    const observed = () => this.state.view?.sessionId === identity.sessionId && [...this.state.history, ...this.state.view.messages].some(m => m.operationId === identity.operationId);
+    const observed = () => this.timeline
+      ? this.localDurable && this.state.localTimeline?.sessionId === identity.sessionId && this.state.localTimeline.rows.some(m => confirmedOperation(m) === identity.operationId) || this.timeline.hasOperation(identity.sessionId, identity.operationId)
+      : this.state.view?.sessionId === identity.sessionId && [...this.state.history, ...this.state.view.messages].some(m => m.operationId === identity.operationId);
     if (observed()) return 'observed';
     try {
-      const entries = await this.store.load(this.origin);
+      const { entries, uncertain } = await this.journal(async () => ({ entries: await this.store.load(this.origin), uncertain: this.journalState().state.uncertain }));
       if (!current()) return 'unknown';
       if (observed()) return 'observed';
+      if (uncertain) return 'unknown';
       const entry = entries.find(e => e.origin === identity.origin && e.sessionId === identity.sessionId && e.operationId === identity.operationId);
       return entry ? normalizePending(entry).state : 'unknown';
     } catch { return 'unknown'; }
   }
-  private publish(patch: Partial<ChatSnapshot>) { this.state = { ...this.state, ...patch, detached: Object.freeze(this.detached.map(item => item.range)) }; for (const listener of this.listeners) listener(this.state); }
+  private publish(patch: Partial<ChatSnapshot>) {
+    this.state = { ...this.state, ...patch, detached: Object.freeze(this.detached.map(item => item.range)) };
+    this.timeline?.setPending(this.state.localTimeline?.sessionId ?? null, this.state.pending.map(entry => entry.operationId));
+    for (const listener of this.listeners) listener(this.state);
+  }
   private updateView(view: ChatView) {
     const changed = this.state.view?.sessionId !== view.sessionId;
-    if (changed) { this.revision++; this.cancelPreparations(); this.imageCache.clear(); this.detached = []; }
+    if (changed) { this.revision++; this.sessionRevision++; this.cancelPreparations(); this.imageCache.clear(); this.detached = []; }
+    if (this.timeline) {
+      const localTimeline = this.state.localTimeline?.sessionId === view.sessionId ? this.state.localTimeline : { sessionId: view.sessionId, scope: null, rows: [], hasOlder: true };
+      if (this.state.localTimeline?.sessionId !== view.sessionId) this.localDurable = false;
+      this.publish({ view, localTimeline, history: [], before: null, pending: this.entries.filter(e => e.sessionId === view.sessionId) });
+      if (changed) this.timeline.sessionChanged(view.sessionId);
+      return;
+    }
     let history = changed ? [] : this.state.history;
     let before = changed ? view.before : this.state.before;
     const previous = changed ? undefined : this.state.view;
@@ -225,12 +273,22 @@ export class ChatController {
   async start() {
     this.stop(); this.stopped = false; const epoch = ++this.epoch;
     await this.serial(async () => {
-      const entries = await this.store.load(this.origin);
+      const { entries, uncertain } = await this.journal(async () => ({ entries: await this.store.load(this.origin), uncertain: this.journalState().state.uncertain }));
       if (epoch !== this.epoch) return;
       this.entries = entries.filter(e => e.origin === this.origin).map(normalizePending);
-      this.journalUncertain = false;
+      this.journalUncertain = uncertain;
     });
     if (epoch !== this.epoch) return;
+    this.timeline?.start((timeline, durable) => {
+      if (this.stopped || epoch !== this.epoch || (timeline && this.state.view && timeline.sessionId !== this.state.view.sessionId)) return;
+      const previous = this.state.localTimeline?.scope, next = timeline?.scope;
+      if (previous && (!next || previous.generation !== next.generation || previous.storeId !== next.storeId)) {
+        this.revision++; this.cancelPreparations(); this.imageCache.clear();
+      }
+      this.localDurable = durable;
+      this.publish({ localTimeline: timeline, pending: timeline ? this.entries.filter(e => e.sessionId === timeline.sessionId) : [] });
+      if (timeline && durable) this.settleObserved(timeline.sessionId, timeline.rows.map(confirmedOperation).filter((id): id is string => !!id));
+    }, () => this.accessDenied(epoch), () => this.reauthorizationRequired(epoch), (sessionId, ids) => this.settleObserved(sessionId, ids));
     await this.connect(epoch);
   }
   private async connect(epoch: number) {
@@ -255,6 +313,7 @@ export class ChatController {
       }, error => this.disconnected(epoch, connectionId, error), delivery);
       if (epoch !== this.epoch || connectionId !== this.connectionId || this.stopped) { port.close(); return; }
       this.port = port; this.publish({ connection: 'online' });
+      void this.timeline?.refresh().catch(() => {});
       void this.reconcile();
     } catch (error) { this.disconnected(epoch, connectionId, error); }
   }
@@ -263,11 +322,14 @@ export class ChatController {
     this.connectionId++; this.cancelPreparations();
     this.port?.close(); this.port = null;
     const info = error as { retryable?: boolean; code?: string } | null;
+    if (info?.code === 'refresh_pending') { this.reauthorizationRequired(epoch); return; }
     const denied = info?.retryable === false || info?.code === 'authorization_required';
     const disconnectedId = this.connectionId;
+    if (denied && this.timeline) { void this.timeline.revoke().catch(() => {}); return; }
     if (denied) this.imageCache.clear(new Error('access_denied'));
     this.publish({ connection: 'offline', failure: denied ? 'access_denied' : 'unavailable' });
     if (denied) return;
+    void this.timeline?.refresh().catch(() => {});
     const schedule = () => {
       if (this.stopped || epoch !== this.epoch || disconnectedId !== this.connectionId) return;
       if (!this.timer) this.timer = setTimeout(() => { this.timer = null; void this.connect(epoch); }, 2000);
@@ -275,23 +337,54 @@ export class ChatController {
     if (!this.checkAuthorization) { schedule(); return; }
     void this.checkAuthorization().then(valid => {
       if (this.stopped || epoch !== this.epoch || disconnectedId !== this.connectionId) return;
-      if (!valid) { this.imageCache.clear(new Error('access_denied')); this.publish({ failure: 'access_denied' }); } else schedule();
+      if (!valid) { if (this.timeline) void this.timeline.revoke().catch(() => {}); else { this.imageCache.clear(new Error('access_denied')); this.publish({ failure: 'access_denied' }); } } else schedule();
     }, error => {
       if (this.stopped || epoch !== this.epoch || disconnectedId !== this.connectionId) return;
-      if ((error as { code?: string })?.code === 'authorization_required') { this.imageCache.clear(new Error('access_denied')); this.publish({ failure: 'access_denied' }); } else schedule();
+      if ((error as { code?: string })?.code === 'refresh_pending') this.reauthorizationRequired(epoch);
+      else if ((error as { code?: string })?.code === 'authorization_required') { if (this.timeline) void this.timeline.revoke().catch(() => {}); else { this.imageCache.clear(new Error('access_denied')); this.publish({ failure: 'access_denied' }); } } else schedule();
     });
   }
+  private reauthorizationRequired(epoch: number) {
+    if (this.stopped || epoch !== this.epoch || this.state.failure === 'reauthorization_required') return;
+    this.connectionId++; this.revision++; this.cancelPreparations();
+    if (this.timer) clearTimeout(this.timer); this.timer = null;
+    this.port?.close(); this.port = null;
+    this.publish({ connection: 'offline', failure: 'reauthorization_required' });
+    this.timeline?.pauseForReauth();
+  }
+  private accessDenied(epoch: number) {
+    if (this.stopped || epoch !== this.epoch) return;
+    this.connectionId++; this.revision++; this.sessionRevision++; this.cancelPreparations(); this.imageCache.clear(new Error('access_denied'));
+    if (this.timer) clearTimeout(this.timer); this.timer = null;
+    this.port?.close(); this.port = null;
+    this.publish({ connection: 'offline', failure: 'access_denied', view: null, localTimeline: undefined, history: [], before: null, pending: [] });
+  }
+  private settleObserved(sessionId: string, ids: readonly string[]) {
+    const observed = new Set(ids);
+    const current = this.scope();
+    if (!this.entries.some(e => e.sessionId === sessionId && observed.has(e.operationId))) return;
+    void this.serial(async () => {
+      if (!current() || this.state.localTimeline?.sessionId !== sessionId) return;
+      const next = this.entries.filter(e => e.sessionId !== sessionId || !observed.has(e.operationId));
+      if (next.length === this.entries.length) return;
+      const previous = this.entries;
+      await this.saveScopedEntries(next, previous, () => current() && this.state.localTimeline?.sessionId === sessionId,
+        () => { this.entries = next; this.publish({ pending: next.filter(e => e.sessionId === sessionId) }); });
+    }).catch(() => {});
+  }
+  async forgetLocal() { await this.timeline?.forget(); }
   stop() {
-    this.stopped = true; this.epoch++; this.revision++; this.cancelPreparations(); this.imageCache.clear(); this.detached = [];
+    this.stopped = true; this.epoch++; this.revision++; this.sessionRevision++; this.cancelPreparations(); this.imageCache.clear(); this.detached = [];
     if (this.timer) clearTimeout(this.timer); this.timer = null;
     if (this.reconcileTimer) clearTimeout(this.reconcileTimer); this.reconcileTimer = null;
-    this.port?.close(); this.port = null;
-    this.publish({ connection: 'offline', failure: null, view: null, history: [], before: null, pending: [] });
+    this.port?.close(); this.port = null; this.timeline?.stop(); this.localDurable = false;
+    this.publish({ connection: 'offline', failure: null, view: null, localTimeline: undefined, history: [], before: null, pending: [] });
   }
   private guard(epoch: number, revision: number, sessionId: string) {
     if (this.epoch !== epoch || this.revision !== revision || this.state.view?.sessionId !== sessionId || this.stopped) throw new Error('session_changed');
   }
   async loadOlder(): Promise<void> {
+    if (this.timeline) return this.timeline.loadOlder();
     const { view, before } = this.state; const port = this.port;
     if (!view || !before || !port || this.historyLoading) return;
     const epoch = this.epoch, revision = this.revision, connectionId = this.connectionId;
@@ -339,7 +432,7 @@ export class ChatController {
     if (placement && placement.snapshot !== this.state) return Promise.reject(new Error('session_changed'));
     const anchor = placement ? { after: placement.after, ...(placement.predecessor === undefined ? {} : { predecessor: placement.predecessor }) } : undefined;
     if (anchor && !validAnchor(anchor)) return Promise.reject(new Error('invalid_anchor'));
-    if (anchor?.predecessor && !this.state.pending.some(e => e.operationId === anchor.predecessor) && ![...this.state.history, ...this.state.view.messages].some(m => m.operationId === anchor.predecessor)) return Promise.reject(new Error('invalid_anchor'));
+    if (anchor?.predecessor && !this.state.pending.some(e => e.operationId === anchor.predecessor) && !this.state.localTimeline?.rows.some(m => m.operationId === anchor.predecessor) && (this.timeline || ![...this.state.history, ...this.state.view.messages].some(m => m.operationId === anchor.predecessor))) return Promise.reject(new Error('invalid_anchor'));
     const captured = anchor ? { after: anchor.after, ...(anchor.predecessor ? { predecessor: anchor.predecessor } : {}) } : undefined;
     const current = this.scope();
     return this.serial(() => { if (!current()) throw new Error('session_changed'); return this.sendOnce(text, prepare, captured); });
@@ -406,10 +499,23 @@ export class ChatController {
     if (!current || current.state === 'submitted' || (current.attempt !== undefined && receipt.attempt < current.attempt)) return;
     // A proven terminal result for an attempt must not be reversed by a late reply.
     if (current.attempt === receipt.attempt && current.state !== 'unknown' && current.state !== receipt.state) return;
-    const visible = this.state.view?.messages.some(m => m.operationId === entry.operationId) === true;
-    const next: Pending[] = receipt.state === 'submitted' && visible ? this.entries.filter(e => e.sessionId !== entry.sessionId || e.operationId !== entry.operationId) : this.entries.map(e => e.sessionId !== entry.sessionId || e.operationId !== entry.operationId ? e : receipt.state === 'submitted' ? { ...e, state: 'submitted', attempt: receipt.attempt, deliveryVersion: 2, messageId: receipt.messageId ?? undefined, error: undefined } : { ...e, state: 'failed', attempt: receipt.attempt, deliveryVersion: 2, error: receipt.error ?? undefined, messageId: undefined });
-    await this.saveEntries(next); this.guard(epoch, revision, entry.sessionId);
-    this.entries = next; this.publish({ pending: next.filter(e => e.sessionId === entry.sessionId) });
+    const visible = this.localDurable && this.state.localTimeline?.rows.some(m => confirmedOperation(m) === entry.operationId) === true || (!this.timeline && this.state.view?.messages.some(m => m.operationId === entry.operationId) === true);
+    const confirmed: Pending[] = this.entries.map(e => e.sessionId !== entry.sessionId || e.operationId !== entry.operationId ? e : receipt.state === 'submitted' ? { ...e, state: 'submitted', attempt: receipt.attempt, deliveryVersion: 2, messageId: receipt.messageId ?? undefined, error: undefined } : { ...e, state: 'failed', attempt: receipt.attempt, deliveryVersion: 2, error: receipt.error ?? undefined, messageId: undefined });
+    const next = receipt.state === 'submitted' && visible ? this.entries.filter(e => e.sessionId !== entry.sessionId || e.operationId !== entry.operationId) : confirmed;
+    const previous = this.entries;
+    const sessionRevision = this.sessionRevision;
+    const sameSession = () => !this.stopped && this.epoch === epoch && this.sessionRevision === sessionRevision && this.state.view?.sessionId === entry.sessionId;
+    const stillCurrent = () => sameSession() && this.revision === revision;
+    const commit = (entries: Pending[]) => { this.entries = entries; this.publish({ pending: entries.filter(e => e.sessionId === entry.sessionId) }); };
+    await this.journal(async () => {
+      if (!stillCurrent()) return;
+      await this.writeEntries(next);
+      if (stillCurrent()) { commit(next); return; }
+      if (sameSession()) {
+        if (next !== confirmed) await this.writeEntries(confirmed);
+        if (sameSession()) commit(confirmed);
+      } else await this.writeEntries(previous);
+    });
   }
   reconcile(): Promise<void> { return this.serial(() => this.reconcileOnce()); }
   private async reconcileOnce(): Promise<void> {

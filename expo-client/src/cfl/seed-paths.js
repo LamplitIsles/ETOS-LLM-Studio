@@ -9,7 +9,7 @@ export function isSeedApiRequest(method, value) {
   if (method === 'GET') {
     if (isWorkspaceImageGet(value)) return true;
     if (query === undefined && (['/api/auth/status', '/api/chat/appearance', '/api/chat/models', '/api/background-settings', '/api/tts/settings', '/api/avatars/companion', '/api/backgrounds/landscape', '/api/backgrounds/portrait'].includes(path) ||
-      new RegExp(`^/api/chat/media/${id}/(?:preview|original)$`).test(path) || new RegExp(`^/api/chat/files/${id}$`).test(path) || /^\/api\/stickers\/media\/[a-f0-9]{64}\/(?:thumbnail|original)$/.test(path))) return true;
+      new RegExp(`^/api/chat/media/${id}/(?:preview|original)$`).test(path) || new RegExp(`^/api/image-thumbnails/chat/${id}$`).test(path) || new RegExp(`^/api/chat/files/${id}$`).test(path) || /^\/api\/stickers\/media\/[a-f0-9]{64}\/(?:thumbnail|original)$/.test(path))) return true;
     if (!/^\/api\/stickers\/(?:packs(?:\/[A-Za-z0-9_-]{1,100})?|favorites|search)$/.test(path) || query === undefined) return false;
     const params = new URLSearchParams(query), keys = [...params.keys()];
     return keys.every((key, i) => ['sessionId', 'limit', 'cursor', 'query'].includes(key) && keys.indexOf(key) === i) && params.has('sessionId') && params.has('limit');

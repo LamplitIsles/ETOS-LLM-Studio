@@ -15,7 +15,7 @@ export interface AuthDependencies {
   now(): number;
 }
 export class AuthError extends Error {
-  constructor(readonly code: 'invalid_origin' | 'invalid_callback' | 'cancelled' | 'authorization_required' | 'unavailable' | 'superseded') { super(code); }
+  constructor(readonly code: 'invalid_origin' | 'invalid_callback' | 'cancelled' | 'authorization_required' | 'refresh_pending' | 'unavailable' | 'superseded') { super(code); }
 }
 export function httpsOrigin(value: string): string {
   let u: URL;
@@ -79,16 +79,42 @@ export class NativeAuth {
     this.current(generation, expectedOrigin);
     return value;
   }
+  /** An existing grant permits this device to open its own cached session offline. */
+  async hasOfflineGrant(expectedOrigin: string): Promise<boolean> {
+    expectedOrigin = httpsOrigin(expectedOrigin);
+    if (this.origin !== expectedOrigin) throw new AuthError('superseded');
+    const generation = this.generation;
+    const grant = await this.d.store.load(expectedOrigin);
+    this.current(generation, expectedOrigin);
+    return !!grant && typeof grant.refreshToken === 'string' && grant.refreshToken.length > 0;
+  }
+  /** A stale connection must not revoke a newer sign-in or another origin. */
+  revoker(expectedOrigin: string): () => Promise<void> {
+    const generation = this.generation;
+    return async () => {
+      if (this.origin !== expectedOrigin || this.generation !== generation) return;
+      ++this.generation; this.refresh = null;
+      await this.write(() => this.d.store.remove(expectedOrigin));
+    };
+  }
   async token(forceRefresh = false): Promise<string> {
     const origin = this.origin; if (!origin) throw new AuthError('invalid_origin');
     if (this.refresh) return this.refresh;
     const generation = this.generation;
     const task = (async () => {
       const grant = await this.d.store.load(origin); this.current(generation, origin);
-      if (!grant || grant.pending) throw new AuthError('authorization_required');
+      if (!grant) throw new AuthError('authorization_required');
+      if (grant.pending) throw new AuthError('refresh_pending');
       if (!forceRefresh && grant.expiresAt > this.d.now() + 30000) return grant.accessToken;
       await this.save(origin, generation, { ...grant, pending: true }); this.current(generation, origin);
-      const next = await this.exchange(origin, { grant_type: 'refresh_token', client_id: 'etos', refresh_token: grant.refreshToken, resource: origin });
+      let next: Grant;
+      try { next = await this.exchange(origin, { grant_type: 'refresh_token', client_id: 'etos', refresh_token: grant.refreshToken, resource: origin }); }
+      catch (error) {
+        if (error instanceof AuthError && error.code === 'authorization_required') {
+          await this.write(async () => { this.current(generation, origin); await this.d.store.remove(origin); });
+        }
+        throw error;
+      }
       this.current(generation, origin); await this.save(origin, generation, next); this.current(generation, origin);
       return next.accessToken;
     })();

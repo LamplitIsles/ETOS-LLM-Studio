@@ -146,3 +146,22 @@ test('a real admitted send stays ahead of its streamed reply and keeps its key o
     await admission.completion;
   } finally { controller.stop(); }
 });
+
+test('offline replica keeps published bubble identities and the accepted send replaces its local draft', () => {
+  const sessionId = baseView.sessionId;
+  const operationId = 'a472a93f-79e2-4add-8abb-9e52bdefc09a';
+  const common = { sessionId, operationId: null, orderKey: 'a1', messageId: 'reply', turnId: null, createdAt: 2, renderJson: '{}' };
+  const file = { attachmentId: 'file', name: 'note.txt', mediaType: 'text/plain', size: 1, availability: 'available' };
+  const localTimeline = { sessionId, scope: { generation: 'g', storeId: 's' }, hasOlder: false, rows: [
+    { ...common, operationId, messageId: 'accepted', orderKey: 'a0', segmentIndex: -1, role: 'user' as const, text: '你好' },
+    { ...common, segmentIndex: 0, role: 'agent' as const, text: '第一句。', renderJson: JSON.stringify({ files: [file] }) },
+    { ...common, segmentIndex: 1, role: 'agent' as const, text: '第二句。' },
+  ] };
+  const result = rowsFor({ ...snapshot({}), connection: 'offline', view: null, localTimeline,
+    pending: [{ origin: 'https://example.test', sessionId, operationId, text: '你好', state: 'unknown', createdAt: 1 }] });
+  assert.deepEqual(result.map(row => row._id), [
+    JSON.stringify(['user', sessionId, operationId]), JSON.stringify(['reply', sessionId, 'reply', 0]), JSON.stringify(['reply', sessionId, 'reply', 1]),
+  ]);
+  assert.deepEqual(result[1]?.original?.files, [file]);
+  assert.equal(result[2]?.original, undefined);
+});

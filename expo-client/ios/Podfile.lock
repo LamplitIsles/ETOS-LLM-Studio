@@ -201,6 +201,8 @@ PODS:
     - ExpoModulesCore
   - ExpoSharing (58.0.22):
     - ExpoModulesCore
+  - ExpoSQLite (58.0.18):
+    - ExpoModulesCore
   - ExpoSymbols (58.0.4):
     - ExpoModulesCore
   - ExpoUI (58.0.27):
@@ -2429,7 +2431,7 @@ DEPENDENCIES:
   - expo-dev-launcher (from `../node_modules/expo-dev-launcher`)
   - expo-dev-menu (from `../node_modules/expo-dev-menu`)
   - expo-dev-menu-interface (from `../node_modules/expo-dev-menu-interface/ios`)
-  - ExpoApplication (from `../node_modules/expo-auth-session/node_modules/expo-application/ios`)
+  - ExpoApplication (from `../node_modules/expo-application/ios`)
   - ExpoAsset (from `../node_modules/expo-asset/ios`)
   - ExpoAudio (from `../node_modules/expo-audio/ios`)
   - ExpoClipboard (from `../node_modules/expo-clipboard/ios`)
@@ -2451,6 +2453,7 @@ DEPENDENCIES:
   - ExpoModulesWorkletsAdapter (from `../node_modules/expo-modules-core`)
   - ExpoSecureStore (from `../node_modules/expo-secure-store/ios`)
   - ExpoSharing (from `../node_modules/expo-sharing/ios`)
+  - ExpoSQLite (from `../node_modules/expo-sqlite/ios`)
   - ExpoSymbols (from `../node_modules/expo-symbols/ios`)
   - "ExpoUI (from `../node_modules/@expo/ui/ios`)"
   - ExpoWebBrowser (from `../node_modules/expo-web-browser/ios`)
@@ -2584,7 +2587,7 @@ EXTERNAL SOURCES:
   expo-dev-menu-interface:
     :path: "../node_modules/expo-dev-menu-interface/ios"
   ExpoApplication:
-    :path: "../node_modules/expo-auth-session/node_modules/expo-application/ios"
+    :path: "../node_modules/expo-application/ios"
   ExpoAsset:
     :path: "../node_modules/expo-asset/ios"
   ExpoAudio:
@@ -2627,6 +2630,8 @@ EXTERNAL SOURCES:
     :path: "../node_modules/expo-secure-store/ios"
   ExpoSharing:
     :path: "../node_modules/expo-sharing/ios"
+  ExpoSQLite:
+    :path: "../node_modules/expo-sqlite/ios"
   ExpoSymbols:
     :path: "../node_modules/expo-symbols/ios"
   ExpoUI:
@@ -2860,6 +2865,7 @@ SPEC CHECKSUMS:
   ExpoModulesWorkletsAdapter: 654b355df0e5dadb2260ce650758ba39d86833b1
   ExpoSecureStore: fe38b7c23d08d3fc293b7301f4068c35ba26a9ae
   ExpoSharing: 2a17dd95a9a9b32046b206bce7b55f5fbfac920b
+  ExpoSQLite: 1e1df392c3cc376aa8d4d75b68359e727dd835e8
   ExpoSymbols: 460147375f934214b5cdeaf412e6c15fa4ff9ea3
   ExpoUI: e6d69eaadf3de0f2fb4b92b84eed99366f4444d4
   ExpoWebBrowser: 0e67e2ac4c0b75f3f54902ce33cf4ec450901ddb

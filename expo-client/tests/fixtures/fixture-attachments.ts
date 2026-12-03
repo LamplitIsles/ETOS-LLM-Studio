@@ -1,4 +1,4 @@
-import { fixtureImageBase64 } from './fixture-art';
+import { fixtureImageBase64, fixtureThumbnailBase64 } from './fixture-art';
 import type { ApiTransport } from '../../src/cfl/transport';
 import { createHash } from 'node:crypto';
 import { StickerFavoriteSchema, StickerFavoriteImageSchema, validate, type Sticker, type StickerFavorite, type StickerFavoriteImage } from '../../vendor/contracts/src/index';
@@ -25,6 +25,8 @@ export function createFixtureMedia(): ApiTransport {
   let model = 'gpt-6.1-sol', fast = true;
   const tts = { provider: 'minimax' as 'minimax' | 'alibaba' | 'bytedance' | 'elevenlabs', voices: { minimax: 'fixture-voice', alibaba: '', bytedance: '', elevenlabs: '' }, speeds: { minimax: null as number | null, bytedance: null as number | null }, configured: { alibaba: false, bytedance: false, elevenlabs: false } };
   const read = async (path: string): Promise<Response> => {
+    const thumbnail = /^\/api\/image-thumbnails\/chat\/([A-Za-z0-9_-]{1,100})$/.exec(path);
+    if (thumbnail && (['fixture-image', 'fixture-agent-sticker'].includes(thumbnail[1]) || images.has(thumbnail[1]))) return new Response(bytes(fixtureThumbnailBase64), { headers: { 'Content-Type': 'image/webp' } });
     if (path === '/api/chat/appearance') return Response.json({ companionName: 'Mica', userName: '', ...(backgrounds.size ? { backgrounds: { landscape: '/api/backgrounds/landscape', portrait: '/api/backgrounds/portrait' } } : {}) });
     if (path === '/api/background-settings') return Response.json(backgroundSnapshot());
     if (path === '/api/backgrounds/landscape' || path === '/api/backgrounds/portrait') {

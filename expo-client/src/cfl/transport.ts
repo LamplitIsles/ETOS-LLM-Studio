@@ -33,6 +33,7 @@ export function nativeTransport(originInput: string, auth: NativeAuth, fetcher: 
       if (url.origin !== origin || !url.pathname.startsWith('/api/') || url.hash) throw new Error('invalid_media');
       const requestHeaders = new Headers(init.headers); const authHeaders = await headers();
       requestHeaders.set('Authorization', authHeaders.Authorization); requestHeaders.set('Origin', origin);
+      if (init.signal?.aborted) throw new Error('session_changed');
       return fetcher(url.toString(), { ...init, headers: requestHeaders, credentials: 'omit', redirect: 'error' });
     },
     async read(path: string, init?: RequestInit) { return this.request(path, init); },
@@ -55,19 +56,22 @@ export function webTransport(origin: string) {
   };
 }
 export type ImageData = { bytes: Uint8Array; contentType: string };
-export async function loadImage(transport: MediaTransport, attachmentId: string, isCurrent: () => boolean, variant: 'preview' | 'original' = 'preview', signal?: AbortSignal): Promise<ImageData> {
-  if (!/^[A-Za-z0-9_-]{1,100}$/.test(attachmentId) || (variant !== 'preview' && variant !== 'original') || !isCurrent()) throw new Error('invalid_media');
-  const get = (variant: string) => transport.read(`/api/chat/media/${attachmentId}/${variant}`, { signal });
-  let response = await get(variant);
-  if (!isCurrent()) { await response.body?.cancel().catch(() => {}); throw new Error('session_changed'); }
-  if (variant === 'preview' && response.status === 404) response = await get('original');
+export type ChatImageVariant = 'thumbnail' | 'original';
+export const MAX_THUMBNAIL_BYTES = 1024 * 1024;
+export async function loadImage(transport: MediaTransport, attachmentId: string, isCurrent: () => boolean, variant: ChatImageVariant = 'original', signal?: AbortSignal): Promise<ImageData> {
+  if (!/^[A-Za-z0-9_-]{1,100}$/.test(attachmentId) || (variant !== 'thumbnail' && variant !== 'original') || !isCurrent()) throw new Error('invalid_media');
+  const path = variant === 'thumbnail' ? `/api/image-thumbnails/chat/${attachmentId}` : `/api/chat/media/${attachmentId}/original`;
+  const response = await transport.read(path, { signal });
   if (!isCurrent()) { await response.body?.cancel().catch(() => {}); throw new Error('session_changed'); }
   if (response.status === 401 || response.status === 403) throw new Error('access_denied');
   if (response.status === 404) throw new Error('missing');
   if (!response.ok || response.redirected) throw new Error('unavailable');
   const contentType = response.headers.get('content-type')?.split(';')[0].toLowerCase() ?? '';
-  if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(contentType)) throw new Error('invalid_media');
-  return { bytes: await readBoundedBody(response, 8_000_000, isCurrent, 'invalid_media'), contentType };
+  if (!(variant === 'thumbnail' ? ['image/webp'] : ['image/png', 'image/jpeg', 'image/webp', 'image/gif']).includes(contentType)) {
+    if (variant === 'thumbnail') await response.body?.cancel().catch(() => {});
+    throw new Error('invalid_media');
+  }
+  return { bytes: await readBoundedBody(response, variant === 'thumbnail' ? MAX_THUMBNAIL_BYTES : 8_000_000, isCurrent, 'invalid_media'), contentType };
 }
 
 /** Read the entire response within a size and session bound, including chunked responses. */
